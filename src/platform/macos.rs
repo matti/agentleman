@@ -1,0 +1,161 @@
+use std::process::{Child, Command, Stdio};
+
+use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+
+pub struct WakeGuard {
+    caffeinate: Option<Child>,
+}
+
+impl WakeGuard {
+    pub fn acquire(cfg: WakeConfig, _why: &str) -> Result<(Self, ActiveProtection), String> {
+        let mut summary = Vec::new();
+        let mut warnings = Vec::new();
+
+        // caffeinate -i -m -s prevents idle, disk, and system sleep (AC);
+        // note: macOS lid-close sleep on battery requires `sudo pmset -b disablesleep 1`.
+        let child = Command::new("caffeinate")
+            .args(["-i", "-m", "-s"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start caffeinate: {e}"))?;
+
+        summary.push("caffeinate (-i -m -s)".to_string());
+        warnings.push(
+            "macOS: closing the lid on battery may also require `sudo pmset -b disablesleep 1`"
+                .to_string(),
+        );
+        if cfg.power_saver {
+            warnings.push(
+                "macOS: switching to Low Power Mode requires System Settings or sudo pmset"
+                    .to_string(),
+            );
+        }
+
+        Ok((
+            Self {
+                caffeinate: Some(child),
+            },
+            ActiveProtection { summary, warnings },
+        ))
+    }
+
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if let Some(mut child) = self.caffeinate.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+pub fn read_sensors() -> SensorReading {
+    let (battery_pct, battery_status) = read_battery_macos();
+    let lid_closed = read_lid_closed();
+
+    SensorReading {
+        temp_c: None,
+        temp_source: None,
+        battery_pct,
+        battery_status,
+        power_watts: None,
+        lid_closed,
+        display_on: None,
+        display_detail: None,
+        power_profile: None,
+    }
+}
+
+pub fn read_internal_display() -> (Option<bool>, Option<String>) {
+    (None, None)
+}
+
+fn read_battery_macos() -> (Option<u8>, Option<String>) {
+    let Ok(out) = Command::new("pmset").args(["-g", "batt"]).output() else {
+        return (None, None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pct = None;
+    let mut status = None;
+    for line in text.lines() {
+        if let Some(pos) = line.find('%') {
+            let start = line[..pos]
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            if let Ok(v) = line[start..pos].parse::<u8>() {
+                pct = Some(v);
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("discharging") {
+                status = Some("Discharging".to_string());
+            } else if lower.contains("charging") {
+                status = Some("Charging".to_string());
+            } else if lower.contains("charged") {
+                status = Some("Full".to_string());
+            }
+            break;
+        }
+    }
+    (pct, status)
+}
+
+pub fn read_lid_closed() -> Option<bool> {
+    let out = Command::new("ioreg")
+        .args(["-r", "-k", "AppleClamshellState", "-d", "4"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("AppleClamshellState") {
+            if line.contains("Yes") {
+                return Some(true);
+            } else if line.contains("No") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+pub fn lock_screen() -> Result<(), String> {
+    let status = Command::new("pmset")
+        .arg("displaysleepnow")
+        .status()
+        .map_err(|e| format!("pmset displaysleepnow failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pmset displaysleepnow exited with: {status}"))
+    }
+}
+
+pub fn suspend_system() -> Result<(), String> {
+    let status = Command::new("pmset")
+        .arg("sleepnow")
+        .status()
+        .map_err(|e| format!("pmset sleepnow failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pmset sleepnow exited with: {status}"))
+    }
+}
+
+pub fn notify(summary: &str, body: &str, _critical: bool) {
+    let script = format!(
+        "display notification {:?} with title {:?}",
+        body, summary
+    );
+    let _ = Command::new("osascript").args(["-e", &script]).status();
+}

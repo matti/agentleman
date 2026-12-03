@@ -1,0 +1,535 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use zbus::blocking::Connection;
+use zbus::zvariant::{OwnedFd, OwnedValue, Value};
+
+use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+
+struct PowerProfileHold {
+    dest: &'static str,
+    path: &'static str,
+    iface: &'static str,
+    cookie: u32,
+}
+
+pub struct WakeGuard {
+    system_conn: Option<Connection>,
+    session_conn: Option<Connection>,
+    _login_inhibit_fd: Option<OwnedFd>,
+    gnome_inhibit_cookie: Option<u32>,
+    power_profile_hold: Option<PowerProfileHold>,
+    released: bool,
+}
+
+impl WakeGuard {
+    pub fn acquire(cfg: WakeConfig, why: &str) -> Result<(Self, ActiveProtection), String> {
+        let mut summary = Vec::new();
+        let mut warnings = Vec::new();
+
+        let system_conn = Connection::system()
+            .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
+
+        // 1. systemd-logind block inhibitor for lid-switch + sleep + idle
+        let inhibit_reply = system_conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &("handle-lid-switch:sleep:idle", "agentleman", why, "block"),
+            )
+            .map_err(|e| format!("systemd-logind Inhibit failed: {e}"))?;
+
+        let login_fd: OwnedFd = inhibit_reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("Failed to read inhibit file descriptor: {e}"))?;
+        summary.push("systemd-logind (lid+sleep+idle)".to_string());
+
+        // 2. GNOME SessionManager suspend inhibitor (best-effort; prevents GNOME's idle auto-suspend)
+        let session_conn = Connection::session().ok();
+        let mut gnome_cookie = None;
+        if let Some(ref sconn) = session_conn {
+            // Flag 4 = GSM_INHIBITOR_FLAG_SUSPEND (allows display dim/off while blocking suspend)
+            match sconn.call_method(
+                Some("org.gnome.SessionManager"),
+                "/org/gnome/SessionManager",
+                Some("org.gnome.SessionManager"),
+                "Inhibit",
+                &("agentleman", 0u32, why, 4u32),
+            ) {
+                Ok(reply) => {
+                    if let Ok(cookie) = reply.body().deserialize::<u32>() {
+                        gnome_cookie = Some(cookie);
+                        summary.push("GNOME SessionManager (suspend)".to_string());
+                    }
+                }
+                Err(_) => {
+                    // Not running GNOME or session manager unavailable; login1 inhibitor still applies
+                }
+            }
+        }
+
+        // 3. Power profile hold ("power-saver") to reduce heat while carrying the laptop closed
+        let mut power_profile_hold = None;
+        if cfg.power_saver {
+            match hold_power_saver(&system_conn, why) {
+                Ok(hold) => {
+                    power_profile_hold = Some(hold);
+                    summary.push("power-saver".to_string());
+                }
+                Err(e) => {
+                    warnings.push(format!("Could not enable power-saver profile: {e}"));
+                }
+            }
+        }
+
+        let guard = Self {
+            system_conn: Some(system_conn),
+            session_conn,
+            _login_inhibit_fd: Some(login_fd),
+            gnome_inhibit_cookie: gnome_cookie,
+            power_profile_hold,
+            released: false,
+        };
+
+        Ok((guard, ActiveProtection { summary, warnings }))
+    }
+
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+
+        if let (Some(conn), Some(hold)) =
+            (self.system_conn.as_ref(), self.power_profile_hold.take())
+        {
+            let _ = conn.call_method(
+                Some(hold.dest),
+                hold.path,
+                Some(hold.iface),
+                "ReleaseProfile",
+                &(hold.cookie,),
+            );
+        }
+
+        if let (Some(sconn), Some(cookie)) =
+            (self.session_conn.as_ref(), self.gnome_inhibit_cookie.take())
+        {
+            let _ = sconn.call_method(
+                Some("org.gnome.SessionManager"),
+                "/org/gnome/SessionManager",
+                Some("org.gnome.SessionManager"),
+                "Uninhibit",
+                &(cookie,),
+            );
+        }
+
+        // Explicitly close login1 inhibitor FD and D-Bus connections before returning
+        self._login_inhibit_fd.take();
+        self.session_conn.take();
+        self.system_conn.take();
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+fn hold_power_saver(conn: &Connection, reason: &str) -> Result<PowerProfileHold, String> {
+    let candidates = [
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+        ),
+    ];
+
+    let mut last_err = String::new();
+    for (dest, path, iface) in candidates {
+        match conn.call_method(
+            Some(dest),
+            path,
+            Some(iface),
+            "HoldProfile",
+            &("power-saver", reason, "agentleman"),
+        ) {
+            Ok(reply) => {
+                let cookie: u32 = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| format!("Failed to read HoldProfile reply: {e}"))?;
+                return Ok(PowerProfileHold {
+                    dest,
+                    path,
+                    iface,
+                    cookie,
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+pub fn read_sensors() -> SensorReading {
+    let (temp_c, temp_source) = read_temperature();
+    let (battery_pct, battery_status, power_watts) = read_battery();
+    let lid_closed = read_lid_closed();
+    let (display_on, display_detail) = read_internal_display();
+    let power_profile = read_power_profile();
+
+    SensorReading {
+        temp_c,
+        temp_source,
+        battery_pct,
+        battery_status,
+        power_watts,
+        lid_closed,
+        display_on,
+        display_detail,
+        power_profile,
+    }
+}
+
+fn read_temperature() -> (Option<f32>, Option<String>) {
+    let thermal_dir = Path::new("/sys/class/thermal");
+    let Ok(entries) = fs::read_dir(thermal_dir) else {
+        return (None, None);
+    };
+
+    let mut zones: Vec<(String, f32)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("thermal_zone") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ztype) = fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        let Ok(temp_raw) = fs::read_to_string(path.join("temp")) else {
+            continue;
+        };
+        let ztype = ztype.trim().to_string();
+        let Ok(millic) = temp_raw.trim().parse::<i64>() else {
+            continue;
+        };
+        if millic <= 0 || millic > 150_000 {
+            continue;
+        }
+        zones.push((ztype, millic as f32 / 1000.0));
+    }
+
+    // Priority order for CPU / package sensors
+    let preferred = [
+        "x86_pkg_temp",
+        "TCPU",
+        "coretemp",
+        "k10temp",
+        "zenpower",
+        "cpu-thermal",
+        "acpitz",
+    ];
+
+    for want in preferred {
+        if let Some((ztype, temp)) = zones.iter().find(|(t, _)| t.eq_ignore_ascii_case(want)) {
+            return (Some(*temp), Some(ztype.clone()));
+        }
+    }
+
+    // Fallback: hottest valid thermal zone (ignoring dummy INT3400 Thermal)
+    zones
+        .into_iter()
+        .filter(|(t, _)| !t.eq_ignore_ascii_case("INT3400 Thermal"))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(t, v)| (Some(v), Some(t)))
+        .unwrap_or((None, None))
+}
+
+fn read_battery() -> (Option<u8>, Option<String>, Option<f32>) {
+    let ps_dir = Path::new("/sys/class/power_supply");
+    let Ok(entries) = fs::read_dir(ps_dir) else {
+        return (None, None, None);
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_battery = fs::read_to_string(path.join("type"))
+            .map(|s| s.trim().eq_ignore_ascii_case("battery"))
+            .unwrap_or(false);
+        if !is_battery {
+            continue;
+        }
+        let pct = fs::read_to_string(path.join("capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let status = fs::read_to_string(path.join("status"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        let power_watts = fs::read_to_string(path.join("power_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .map(|uw| (uw.abs() / 1_000_000.0) as f32)
+            .or_else(|| {
+                let ua = fs::read_to_string(path.join("current_now"))
+                    .ok()?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()?;
+                let uv = fs::read_to_string(path.join("voltage_now"))
+                    .ok()?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()?;
+                Some(((ua.abs() * uv.abs()) / 1_000_000_000_000.0) as f32)
+            });
+        if pct.is_some() || status.is_some() {
+            return (pct, status, power_watts);
+        }
+    }
+
+    (None, None, None)
+}
+
+pub fn read_internal_display() -> (Option<bool>, Option<String>) {
+    let mut drm_on: Option<bool> = None;
+    let mut details = Vec::new();
+
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            // Internal laptop panel connectors: eDP-* or LVDS-* or DSI-*
+            if !(name_str.contains("-eDP-")
+                || name_str.contains("-LVDS-")
+                || name_str.contains("-DSI-"))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let dpms = fs::read_to_string(path.join("dpms"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            let enabled = fs::read_to_string(path.join("enabled"))
+                .ok()
+                .map(|s| s.trim().to_string());
+
+            let dpms_on = dpms.as_deref().map(|s| s.eq_ignore_ascii_case("on"));
+            let enabled_on = enabled
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("enabled"));
+
+            if dpms_on.is_some() || enabled_on.is_some() {
+                let is_on = dpms_on.unwrap_or(true) && enabled_on.unwrap_or(true);
+                drm_on = Some(is_on);
+                if let Some(d) = dpms {
+                    details.push(format!("dpms={d}"));
+                }
+                if let Some(e) = enabled {
+                    details.push(format!("panel={e}"));
+                }
+                break;
+            }
+        }
+    }
+
+    let mut bl_on: Option<bool> = None;
+    if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+        if let Some(entry) = entries.flatten().next() {
+            let path = entry.path();
+            let actual = fs::read_to_string(path.join("actual_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let max = fs::read_to_string(path.join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let bl_power = fs::read_to_string(path.join("bl_power"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+
+            if actual.is_some() || bl_power.is_some() {
+                let powered = bl_power.map(|p| p == 0).unwrap_or(true);
+                let lit = actual.map(|b| b > 0).unwrap_or(true);
+                bl_on = Some(powered && lit);
+                if let (Some(a), Some(m)) = (actual, max) {
+                    let pct = if m > 0 { (a * 100) / m } else { 0 };
+                    details.push(format!("backlight={pct}%"));
+                } else if let Some(a) = actual {
+                    details.push(format!("backlight={a}"));
+                }
+                if let Some(p) = bl_power {
+                    if p != 0 {
+                        details.push(format!("bl_power={p}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let is_on = match (drm_on, bl_on) {
+        (Some(d), Some(b)) => Some(d && b),
+        (Some(d), None) => Some(d),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let detail = if details.is_empty() {
+        None
+    } else {
+        Some(details.join(", "))
+    };
+
+    (is_on, detail)
+}
+
+pub fn read_lid_closed() -> Option<bool> {
+    // Fast path: /proc/acpi/button/lid/*/state
+    if let Ok(entries) = fs::read_dir("/proc/acpi/button/lid") {
+        for entry in entries.flatten() {
+            if let Ok(content) = fs::read_to_string(entry.path().join("state")) {
+                let lower = content.to_ascii_lowercase();
+                if lower.contains("closed") {
+                    return Some(true);
+                } else if lower.contains("open") {
+                    return Some(false);
+                }
+            }
+        }
+    }
+
+    // Fallback: UPower D-Bus property LidIsClosed
+    let conn = Connection::system().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.UPower"),
+            "/org/freedesktop/UPower",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.UPower", "LidIsClosed"),
+        )
+        .ok()?;
+    let val: OwnedValue = reply.body().deserialize().ok()?;
+    bool::try_from(val).ok()
+}
+
+fn read_power_profile() -> Option<String> {
+    let conn = Connection::system().ok()?;
+    let candidates = [
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+        ),
+    ];
+
+    for (dest, path, iface) in candidates {
+        if let Ok(reply) = conn.call_method(
+            Some(dest),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, "ActiveProfile"),
+        ) {
+            if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
+                if let Ok(profile) = String::try_from(val) {
+                    return Some(profile);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn lock_screen() -> Result<(), String> {
+    if let Ok(sconn) = Connection::session() {
+        if sconn
+            .call_method(
+                Some("org.gnome.ScreenSaver"),
+                "/org/gnome/ScreenSaver",
+                Some("org.gnome.ScreenSaver"),
+                "Lock",
+                &(),
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    // Fallback: loginctl lock-session
+    let status = Command::new("loginctl")
+        .arg("lock-session")
+        .status()
+        .map_err(|e| format!("loginctl lock-session failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("loginctl lock-session exited with: {status}"))
+    }
+}
+
+pub fn suspend_system() -> Result<(), String> {
+    let conn =
+        Connection::system().map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
+    conn.call_method(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1",
+        Some("org.freedesktop.login1.Manager"),
+        "Suspend",
+        &(false,),
+    )
+    .map_err(|e| format!("systemd-logind Suspend failed: {e}"))?;
+    Ok(())
+}
+
+pub fn notify(summary: &str, body: &str, critical: bool) {
+    let Ok(sconn) = Connection::session() else {
+        return;
+    };
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    let urgency: u8 = if critical { 2 } else { 1 };
+    hints.insert("urgency", Value::U8(urgency));
+    let actions: Vec<&str> = Vec::new();
+    let _ = sconn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(
+            "agentleman",
+            0u32,
+            "computer",
+            summary,
+            body,
+            actions,
+            hints,
+            -1i32,
+        ),
+    );
+}

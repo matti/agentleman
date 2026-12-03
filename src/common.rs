@@ -1,0 +1,182 @@
+use std::fmt;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Default)]
+pub struct SensorReading {
+    pub temp_c: Option<f32>,
+    pub temp_source: Option<String>,
+    pub battery_pct: Option<u8>,
+    pub battery_status: Option<String>,
+    pub power_watts: Option<f32>,
+    pub lid_closed: Option<bool>,
+    pub display_on: Option<bool>,
+    pub display_detail: Option<String>,
+    pub power_profile: Option<String>,
+}
+
+impl SensorReading {
+    pub fn is_discharging(&self) -> bool {
+        self.battery_status
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("discharging"))
+            .unwrap_or(false)
+    }
+
+    pub fn format_short(&self) -> String {
+        let mut parts = Vec::new();
+
+        if let Some(t) = self.temp_c {
+            parts.push(format!("CPU {t:.1}°C"));
+        } else {
+            parts.push("CPU ?".to_string());
+        }
+
+        if let Some(pct) = self.battery_pct {
+            let icon = match self.battery_status.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("charging") => "⚡",
+                Some(s) if s.eq_ignore_ascii_case("full") => "🔌",
+                Some(s) if s.eq_ignore_ascii_case("not charging") => "🔌",
+                _ => "🔋",
+            };
+            if let Some(w) = self.power_watts {
+                parts.push(format!("{icon} {pct}% ({w:.1}W)"));
+            } else {
+                parts.push(format!("{icon} {pct}%"));
+            }
+        }
+
+        if let Some(closed) = self.lid_closed {
+            parts.push(if closed {
+                "Lid: closed".to_string()
+            } else {
+                "Lid: open".to_string()
+            });
+        }
+
+        if let Some(ref prof) = self.power_profile {
+            parts.push(format!("Profile: {prof}"));
+        }
+
+        parts.join(" | ")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WakeConfig {
+    pub power_saver: bool,
+}
+
+#[derive(Debug)]
+pub struct ActiveProtection {
+    pub summary: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Display for ActiveProtection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.summary.join(", "))
+    }
+}
+
+pub fn parse_duration(input: &str) -> Result<Duration, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("Empty duration".to_string());
+    }
+
+    // Plain number means minutes
+    if let Ok(mins) = s.parse::<u64>() {
+        if mins == 0 {
+            return Err("Duration must be greater than 0".to_string());
+        }
+        return Ok(Duration::from_secs(mins * 60));
+    }
+
+    let mut total_secs: u64 = 0;
+    let mut num_buf = String::new();
+    let mut parsed_any = false;
+
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else if ch.is_whitespace() {
+            continue;
+        } else {
+            if num_buf.is_empty() {
+                return Err(format!("Invalid duration '{input}' (examples: 30m, 2h, 1h30m)"));
+            }
+            let val: u64 = num_buf
+                .parse()
+                .map_err(|_| format!("Invalid number in duration '{input}'"))?;
+            num_buf.clear();
+            let mult = match ch.to_ascii_lowercase() {
+                's' => 1,
+                'm' => 60,
+                'h' => 3600,
+                'd' => 86400,
+                _ => {
+                    return Err(format!(
+                        "Unknown time unit '{ch}' in duration '{input}' (use s, m, h, or d)"
+                    ))
+                }
+            };
+            total_secs = total_secs
+                .checked_add(val.saturating_mul(mult))
+                .ok_or_else(|| "Duration is too large".to_string())?;
+            parsed_any = true;
+        }
+    }
+
+    if !num_buf.is_empty() {
+        return Err(format!(
+            "Missing time unit in duration '{input}' (examples: 30m, 2h, 1h30m)"
+        ));
+    }
+    if !parsed_any || total_secs == 0 {
+        return Err("Duration must be greater than 0".to_string());
+    }
+
+    Ok(Duration::from_secs(total_secs))
+}
+
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_duration() {
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("45m").unwrap(), Duration::from_secs(45 * 60));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(
+            parse_duration("1h30m").unwrap(),
+            Duration::from_secs(5400)
+        );
+        assert_eq!(parse_duration("15").unwrap(), Duration::from_secs(900));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("0").is_err());
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("10x").is_err());
+        assert!(parse_duration("1h30").is_err());
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(Duration::from_secs(5)), "00:05");
+        assert_eq!(format_duration(Duration::from_secs(125)), "02:05");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "01:01:01");
+    }
+}

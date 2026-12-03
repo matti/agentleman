@@ -1,0 +1,469 @@
+use std::time::Duration;
+
+use crate::common::SensorReading;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopReason {
+    Interrupted,
+    Timeout,
+    CommandFinished(i32),
+    Overheat(f32),
+    LowBattery(u8),
+}
+
+impl StopReason {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            StopReason::Interrupted | StopReason::Timeout => 0,
+            StopReason::CommandFinished(code) => (code & 0xff) as u8,
+            StopReason::Overheat(_) => 3,
+            StopReason::LowBattery(_) => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GuardConfig {
+    pub max_temp_c: Option<f32>,
+    pub temp_grace: Duration,
+    pub min_battery_pct: Option<u8>,
+    pub max_duration: Option<Duration>,
+    pub lock_on_lid: bool,
+    pub suspend_on_exit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardEvaluation {
+    pub stop: Option<StopReason>,
+    pub overheat_warning: bool,
+}
+
+/// Pure, hardware-free state machine that tracks lid transitions, thermal grace
+/// periods, battery discharge guards, timeouts, and exit suspend policy.
+#[derive(Debug, Clone)]
+pub struct GuardState {
+    config: GuardConfig,
+    last_lid_closed: Option<bool>,
+    overheat_since: Option<Duration>,
+}
+
+impl GuardState {
+    pub fn new(config: GuardConfig, initial_lid_closed: Option<bool>) -> Self {
+        Self {
+            config,
+            last_lid_closed: initial_lid_closed,
+            overheat_since: None,
+        }
+    }
+
+    /// Processes a lid sensor reading and returns `true` if the screen should be
+    /// locked immediately (transition from open to closed with lock-on-lid enabled).
+    pub fn on_lid_reading(&mut self, lid_closed: Option<bool>) -> bool {
+        let should_lock =
+            self.config.lock_on_lid && self.last_lid_closed == Some(false) && lid_closed == Some(true);
+        if lid_closed.is_some() {
+            self.last_lid_closed = lid_closed;
+        }
+        should_lock
+    }
+
+    /// Checks whether the configured `--for` duration limit has elapsed.
+    pub fn check_timeout(&self, elapsed: Duration) -> bool {
+        self.config
+            .max_duration
+            .map(|limit| elapsed >= limit)
+            .unwrap_or(false)
+    }
+
+    /// Evaluates thermal and battery safety thresholds for the latest sensor sample.
+    pub fn on_sensor_sample(
+        &mut self,
+        elapsed: Duration,
+        reading: &SensorReading,
+    ) -> GuardEvaluation {
+        if self.check_timeout(elapsed) {
+            return GuardEvaluation {
+                stop: Some(StopReason::Timeout),
+                overheat_warning: self.overheat_since.is_some(),
+            };
+        }
+
+        // Thermal guard with grace period
+        if let Some(max_temp) = self.config.max_temp_c {
+            if let Some(temp) = reading.temp_c {
+                if temp >= max_temp {
+                    let since = *self.overheat_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(since) >= self.config.temp_grace {
+                        return GuardEvaluation {
+                            stop: Some(StopReason::Overheat(temp)),
+                            overheat_warning: true,
+                        };
+                    }
+                } else {
+                    self.overheat_since = None;
+                }
+            }
+        }
+
+        // Battery guard (only while actively discharging)
+        if let Some(min_batt) = self.config.min_battery_pct {
+            if reading.is_discharging() {
+                if let Some(pct) = reading.battery_pct {
+                    if pct <= min_batt {
+                        return GuardEvaluation {
+                            stop: Some(StopReason::LowBattery(pct)),
+                            overheat_warning: self.overheat_since.is_some(),
+                        };
+                    }
+                }
+            }
+        }
+
+        GuardEvaluation {
+            stop: None,
+            overheat_warning: self.overheat_since.is_some(),
+        }
+    }
+
+    /// Decides whether the system should be suspended after releasing inhibitors.
+    pub fn should_suspend_on_exit(&self, reason: &StopReason, lid_closed_now: bool) -> bool {
+        if !self.config.suspend_on_exit {
+            return false;
+        }
+        match reason {
+            StopReason::Interrupted => false,
+            StopReason::Timeout | StopReason::CommandFinished(_) => lid_closed_now,
+            StopReason::Overheat(_) | StopReason::LowBattery(_) => true,
+        }
+    }
+}
+
+/// Pure, hardware-free telemetry tracker for `agentleman --test`.
+#[derive(Debug, Clone)]
+pub struct LidTestTracker {
+    guard: GuardState,
+    max_tick_gap: Duration,
+    heartbeats: u64,
+    display_total_ticks: u64,
+    display_off_ticks: u64,
+    first_display_off_after: Option<Duration>,
+    closed_display_detail: Option<String>,
+    min_temp: Option<f32>,
+    max_temp: Option<f32>,
+    start_battery_pct: Option<u8>,
+    profile_during: Option<String>,
+    watts_sum: f64,
+    watts_count: u64,
+    min_watts: Option<f32>,
+    max_watts: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LidTestReport {
+    pub slept: bool,
+    pub wall_elapsed: Duration,
+    pub awake_elapsed: Duration,
+    pub heartbeats: u64,
+    pub max_tick_gap: Duration,
+    pub display_total_ticks: u64,
+    pub display_off_ticks: u64,
+    pub first_display_off_after: Option<Duration>,
+    pub closed_display_detail: Option<String>,
+    pub open_watts: Option<f32>,
+    pub closed_watts: Option<WattsStats>,
+    pub temp_range: Option<(f32, f32)>,
+    pub battery_change: Option<(u8, u8)>,
+    pub profile_during: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WattsStats {
+    pub avg: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl LidTestTracker {
+    pub fn new(config: GuardConfig, start_reading: &SensorReading) -> Self {
+        Self {
+            guard: GuardState::new(config, Some(true)),
+            max_tick_gap: Duration::ZERO,
+            heartbeats: 0,
+            display_total_ticks: 0,
+            display_off_ticks: 0,
+            first_display_off_after: None,
+            closed_display_detail: None,
+            min_temp: start_reading.temp_c,
+            max_temp: start_reading.temp_c,
+            start_battery_pct: start_reading.battery_pct,
+            profile_during: start_reading.power_profile.clone(),
+            watts_sum: 0.0,
+            watts_count: 0,
+            min_watts: None,
+            max_watts: None,
+        }
+    }
+
+    pub fn record_heartbeat(&mut self, wall_gap: Duration) {
+        if wall_gap > self.max_tick_gap {
+            self.max_tick_gap = wall_gap;
+        }
+        self.heartbeats += 1;
+    }
+
+    pub fn record_display(
+        &mut self,
+        closed_elapsed: Duration,
+        display_on: Option<bool>,
+        display_detail: Option<String>,
+    ) {
+        if let Some(is_on) = display_on {
+            self.display_total_ticks += 1;
+            if !is_on {
+                self.display_off_ticks += 1;
+                if self.first_display_off_after.is_none() {
+                    self.first_display_off_after = Some(closed_elapsed);
+                }
+            }
+            if display_detail.is_some() {
+                self.closed_display_detail = display_detail;
+            }
+        }
+    }
+
+    pub fn record_sensor(
+        &mut self,
+        closed_elapsed: Duration,
+        reading: &SensorReading,
+    ) -> Option<StopReason> {
+        if let Some(w) = reading.power_watts {
+            self.watts_sum += w as f64;
+            self.watts_count += 1;
+            self.min_watts = Some(self.min_watts.map_or(w, |m| m.min(w)));
+            self.max_watts = Some(self.max_watts.map_or(w, |m| m.max(w)));
+        }
+
+        if let Some(t) = reading.temp_c {
+            self.min_temp = Some(self.min_temp.map_or(t, |m| m.min(t)));
+            self.max_temp = Some(self.max_temp.map_or(t, |m| m.max(t)));
+        }
+
+        self.guard.on_sensor_sample(closed_elapsed, reading).stop
+    }
+
+    pub fn finish(
+        &self,
+        awake_elapsed: Duration,
+        wall_elapsed: Duration,
+        end_battery_pct: Option<u8>,
+        open_watts: Option<f32>,
+    ) -> LidTestReport {
+        let clock_drift = wall_elapsed.saturating_sub(awake_elapsed);
+        let slept =
+            clock_drift > Duration::from_secs(3) || self.max_tick_gap > Duration::from_secs(3);
+
+        let closed_watts = if self.watts_count > 0 {
+            let avg = (self.watts_sum / self.watts_count as f64) as f32;
+            Some(WattsStats {
+                avg,
+                min: self.min_watts.unwrap_or(avg),
+                max: self.max_watts.unwrap_or(avg),
+            })
+        } else {
+            None
+        };
+
+        let temp_range = match (self.min_temp, self.max_temp) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        };
+
+        let battery_change = match (self.start_battery_pct, end_battery_pct) {
+            (Some(b0), Some(b1)) => Some((b0, b1)),
+            _ => None,
+        };
+
+        LidTestReport {
+            slept,
+            wall_elapsed,
+            awake_elapsed,
+            heartbeats: self.heartbeats,
+            max_tick_gap: self.max_tick_gap,
+            display_total_ticks: self.display_total_ticks,
+            display_off_ticks: self.display_off_ticks,
+            first_display_off_after: self.first_display_off_after,
+            closed_display_detail: self.closed_display_detail.clone(),
+            open_watts,
+            closed_watts,
+            temp_range,
+            battery_change,
+            profile_during: self.profile_during.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_config() -> GuardConfig {
+        GuardConfig {
+            max_temp_c: Some(85.0),
+            temp_grace: Duration::from_secs(15),
+            min_battery_pct: Some(15),
+            max_duration: None,
+            lock_on_lid: true,
+            suspend_on_exit: true,
+        }
+    }
+
+    fn reading(temp_c: Option<f32>, battery_pct: Option<u8>, status: Option<&str>) -> SensorReading {
+        SensorReading {
+            temp_c,
+            battery_pct,
+            battery_status: status.map(str::to_string),
+            ..SensorReading::default()
+        }
+    }
+
+    #[test]
+    fn lid_open_to_closed_triggers_lock_once() {
+        let mut state = GuardState::new(default_config(), Some(false));
+        assert!(!state.on_lid_reading(Some(false)));
+        assert!(state.on_lid_reading(Some(true)));
+        // Staying closed does not re-trigger lock
+        assert!(!state.on_lid_reading(Some(true)));
+        // Re-opening and closing triggers lock again
+        assert!(!state.on_lid_reading(Some(false)));
+        assert!(state.on_lid_reading(Some(true)));
+    }
+
+    #[test]
+    fn lid_lock_disabled_never_triggers() {
+        let mut cfg = default_config();
+        cfg.lock_on_lid = false;
+        let mut state = GuardState::new(cfg, Some(false));
+        assert!(!state.on_lid_reading(Some(true)));
+    }
+
+    #[test]
+    fn thermal_guard_respects_grace_and_resets_when_cooled() {
+        let mut state = GuardState::new(default_config(), Some(true));
+
+        // Spike starts at t=10s
+        let ev = state.on_sensor_sample(Duration::from_secs(10), &reading(Some(86.0), Some(80), Some("Discharging")));
+        assert_eq!(ev.stop, None);
+        assert!(ev.overheat_warning);
+
+        // Still hot at t=24s (14s elapsed < 15s grace)
+        let ev = state.on_sensor_sample(Duration::from_secs(24), &reading(Some(88.0), Some(80), Some("Discharging")));
+        assert_eq!(ev.stop, None);
+        assert!(ev.overheat_warning);
+
+        // Cools down at t=25s -> resets grace timer
+        let ev = state.on_sensor_sample(Duration::from_secs(25), &reading(Some(80.0), Some(80), Some("Discharging")));
+        assert_eq!(ev.stop, None);
+        assert!(!ev.overheat_warning);
+
+        // Heats up again at t=30s
+        let ev = state.on_sensor_sample(Duration::from_secs(30), &reading(Some(90.0), Some(80), Some("Discharging")));
+        assert_eq!(ev.stop, None);
+        assert!(ev.overheat_warning);
+
+        // Sustained 15s later at t=45s -> trips thermal guard
+        let ev = state.on_sensor_sample(Duration::from_secs(45), &reading(Some(91.5), Some(80), Some("Discharging")));
+        assert_eq!(ev.stop, Some(StopReason::Overheat(91.5)));
+        assert_eq!(ev.stop.unwrap().exit_code(), 3);
+    }
+
+    #[test]
+    fn battery_guard_only_trips_when_discharging() {
+        let mut state = GuardState::new(default_config(), Some(true));
+
+        // Low battery while charging should NOT trip
+        let ev = state.on_sensor_sample(Duration::from_secs(2), &reading(Some(50.0), Some(10), Some("Charging")));
+        assert_eq!(ev.stop, None);
+
+        // Low battery while discharging trips immediately
+        let ev = state.on_sensor_sample(Duration::from_secs(4), &reading(Some(50.0), Some(15), Some("Discharging")));
+        assert_eq!(ev.stop, Some(StopReason::LowBattery(15)));
+        assert_eq!(ev.stop.unwrap().exit_code(), 4);
+    }
+
+    #[test]
+    fn timeout_triggers_stop() {
+        let mut cfg = default_config();
+        cfg.max_duration = Some(Duration::from_secs(120));
+        let mut state = GuardState::new(cfg, Some(true));
+
+        assert!(!state.check_timeout(Duration::from_secs(119)));
+        assert!(state.check_timeout(Duration::from_secs(120)));
+
+        let ev = state.on_sensor_sample(Duration::from_secs(120), &reading(Some(50.0), Some(80), Some("Charging")));
+        assert_eq!(ev.stop, Some(StopReason::Timeout));
+    }
+
+    #[test]
+    fn suspend_policy_on_exit() {
+        let state = GuardState::new(default_config(), Some(true));
+
+        assert!(!state.should_suspend_on_exit(&StopReason::Interrupted, true));
+        assert!(state.should_suspend_on_exit(&StopReason::Timeout, true));
+        assert!(!state.should_suspend_on_exit(&StopReason::Timeout, false));
+        assert!(state.should_suspend_on_exit(&StopReason::CommandFinished(0), true));
+        assert!(!state.should_suspend_on_exit(&StopReason::CommandFinished(0), false));
+        assert!(state.should_suspend_on_exit(&StopReason::Overheat(90.0), false));
+        assert!(state.should_suspend_on_exit(&StopReason::LowBattery(10), false));
+
+        let mut no_suspend = default_config();
+        no_suspend.suspend_on_exit = false;
+        let state_no_suspend = GuardState::new(no_suspend, Some(true));
+        assert!(!state_no_suspend.should_suspend_on_exit(&StopReason::Overheat(90.0), true));
+    }
+
+    #[test]
+    fn lid_test_tracker_detects_awake_and_sleep() {
+        let start = SensorReading {
+            temp_c: Some(52.0),
+            battery_pct: Some(80),
+            power_profile: Some("power-saver".to_string()),
+            ..SensorReading::default()
+        };
+        let mut tracker = LidTestTracker::new(default_config(), &start);
+        tracker.record_heartbeat(Duration::from_millis(250));
+        tracker.record_display(Duration::from_millis(250), Some(true), Some("dpms=On".to_string()));
+        tracker.record_heartbeat(Duration::from_millis(260));
+        tracker.record_display(Duration::from_millis(510), Some(false), Some("dpms=Off".to_string()));
+
+        let sample = SensorReading {
+            temp_c: Some(56.0),
+            battery_pct: Some(79),
+            battery_status: Some("Discharging".to_string()),
+            power_watts: Some(4.2),
+            ..SensorReading::default()
+        };
+        assert_eq!(tracker.record_sensor(Duration::from_secs(2), &sample), None);
+
+        let report_ok = tracker.finish(
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+            Some(79),
+            Some(7.5),
+        );
+        assert!(!report_ok.slept);
+        assert_eq!(report_ok.heartbeats, 2);
+        assert_eq!(report_ok.display_off_ticks, 1);
+        assert_eq!(report_ok.first_display_off_after, Some(Duration::from_millis(510)));
+        assert_eq!(report_ok.temp_range, Some((52.0, 56.0)));
+        assert_eq!(report_ok.battery_change, Some((80, 79)));
+
+        // Wall clock jumping far ahead of monotonic clock indicates system slept
+        let report_slept = tracker.finish(
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+            Some(79),
+            Some(7.5),
+        );
+        assert!(report_slept.slept);
+    }
+}

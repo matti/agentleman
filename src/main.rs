@@ -1,0 +1,656 @@
+mod common;
+mod platform;
+mod state;
+
+use std::io::{self, Write};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use clap::Parser;
+
+use common::{WakeConfig, format_duration, parse_duration};
+use platform::WakeGuard;
+use state::{GuardConfig, GuardState, LidTestTracker, StopReason};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "agentleman",
+    version,
+    about = "Keep your laptop awake with the lid closed for background agents, with thermal, battery, and lock-screen guards."
+)]
+struct Cli {
+    /// Maximum CPU temperature in Celsius before releasing guards and suspending (0 = disabled)
+    #[arg(long, default_value_t = 85.0)]
+    max_temp: f32,
+
+    /// Seconds the CPU must stay at or above max-temp before suspending
+    #[arg(long, default_value_t = 15)]
+    temp_grace: u64,
+
+    /// Minimum battery percentage while discharging before suspending (0 = disabled)
+    #[arg(long, default_value_t = 15)]
+    min_battery: u8,
+
+    /// Automatic time limit (examples: 30m, 2h, 1h30m)
+    #[arg(long = "for", value_name = "DURATION")]
+    duration: Option<String>,
+
+    /// Do not switch to the power-saver profile
+    #[arg(long)]
+    no_power_saver: bool,
+
+    /// Do not lock the screen automatically when the lid closes
+    #[arg(long)]
+    no_lock_on_lid: bool,
+
+    /// Do not suspend after a safety trip, timeout, or finished command (only release inhibitors)
+    #[arg(long)]
+    no_suspend: bool,
+
+    /// Print current sensor readings and exit
+    #[arg(long)]
+    status: bool,
+
+    /// Interactive lid-close test: enable guards, wait for close and reopen, then print a report
+    #[arg(long)]
+    test: bool,
+
+    /// Quiet mode (suppress live status bar)
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// Optional command to run while awake (separate with `--`)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+impl Cli {
+    fn guard_config(&self, max_duration: Option<Duration>) -> GuardConfig {
+        GuardConfig {
+            max_temp_c: if self.max_temp > 0.0 {
+                Some(self.max_temp)
+            } else {
+                None
+            },
+            temp_grace: Duration::from_secs(self.temp_grace),
+            min_battery_pct: if self.min_battery > 0 {
+                Some(self.min_battery)
+            } else {
+                None
+            },
+            max_duration,
+            lock_on_lid: !self.no_lock_on_lid,
+            suspend_on_exit: !self.no_suspend,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if cli.status {
+        print_status();
+        return ExitCode::SUCCESS;
+    }
+
+    if cli.test {
+        return run_lid_test(&cli);
+    }
+
+    let max_duration = match cli.duration.as_deref() {
+        Some(raw) => match parse_duration(raw) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("agentleman: invalid --for value: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let has_child = !cli.command.is_empty();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = Arc::clone(&stop_flag);
+        let _ = ctrlc::set_handler(move || {
+            // When wrapping a child command, let the child process receive and handle Ctrl+C
+            // (interactive agents use Ctrl+C to cancel a turn rather than exit).
+            if !has_child {
+                stop_flag.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    let why = if has_child {
+        format!("agentleman running command: {}", cli.command[0])
+    } else {
+        "agentleman keeping laptop awake with lid closed".to_string()
+    };
+
+    let wake_cfg = WakeConfig {
+        power_saver: !cli.no_power_saver,
+    };
+
+    let (guard, protection) = match WakeGuard::acquire(wake_cfg, &why) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("agentleman: failed to acquire wake guard: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let show_live = !cli.quiet && !has_child;
+
+    if has_child {
+        if !cli.quiet {
+            eprintln!(
+                "[agentleman] active ({}) | guards: max {}°C, min battery {}% | lock on lid: {}",
+                protection,
+                if cli.max_temp > 0.0 {
+                    format!("{:.0}", cli.max_temp)
+                } else {
+                    "off".to_string()
+                },
+                if cli.min_battery > 0 {
+                    cli.min_battery.to_string()
+                } else {
+                    "off".to_string()
+                },
+                if cli.no_lock_on_lid { "no" } else { "yes" }
+            );
+            for w in &protection.warnings {
+                eprintln!("[agentleman] warning: {w}");
+            }
+        }
+    } else if !cli.quiet {
+        println!("agentleman active: keeping laptop awake with lid closed.");
+        println!("  Guards   : {protection}");
+        println!(
+            "  Safety   : temp {} | battery {} | lock on lid: {}",
+            if cli.max_temp > 0.0 {
+                format!("<= {:.0} °C ({}s grace)", cli.max_temp, cli.temp_grace)
+            } else {
+                "off".to_string()
+            },
+            if cli.min_battery > 0 {
+                format!(">= {}% (discharging)", cli.min_battery)
+            } else {
+                "off".to_string()
+            },
+            if cli.no_lock_on_lid { "no" } else { "yes" }
+        );
+        if let Some(d) = max_duration {
+            println!("  Duration : {}", format_duration(d));
+        }
+        for w in &protection.warnings {
+            println!("  Warning  : {w}");
+        }
+        println!("  Stop     : Ctrl+C\n");
+    }
+
+    let mut child = if has_child {
+        let prog = &cli.command[0];
+        let args = &cli.command[1..];
+        match Command::new(prog).args(args).spawn() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                guard.release();
+                eprintln!("agentleman: failed to start '{prog}': {e}");
+                return ExitCode::from(127);
+            }
+        }
+    } else {
+        None
+    };
+
+    let started = Instant::now();
+    let mut state = GuardState::new(cli.guard_config(max_duration), platform::read_lid_closed());
+    let mut last_sensor_check = Instant::now() - Duration::from_secs(10);
+    let mut printed_status_line = false;
+
+    let stop_reason = loop {
+        // 1. Check Ctrl+C (standalone mode)
+        if stop_flag.load(Ordering::SeqCst) {
+            break StopReason::Interrupted;
+        }
+
+        // 2. Check child command exit
+        if let Some(ref mut ch) = child {
+            match ch.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(1);
+                    break StopReason::CommandFinished(code);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[agentleman] error monitoring command: {e}");
+                    break StopReason::CommandFinished(1);
+                }
+            }
+        }
+
+        let elapsed = started.elapsed();
+
+        // 3. Check duration limit
+        if state.check_timeout(elapsed) {
+            break StopReason::Timeout;
+        }
+
+        // 4. Fast lid check (~250ms cadence) -> lock screen immediately on open -> closed
+        if state.on_lid_reading(platform::read_lid_closed()) {
+            let lock_res = platform::lock_screen();
+            if show_live {
+                if printed_status_line {
+                    print!("\r\x1b[2K");
+                }
+                match lock_res {
+                    Ok(()) => println!(
+                        "[{}] Lid closed -> screen locked (staying awake)",
+                        format_duration(elapsed)
+                    ),
+                    Err(e) => eprintln!(
+                        "[{}] Lid closed, but screen lock failed: {e}",
+                        format_duration(elapsed)
+                    ),
+                }
+                printed_status_line = false;
+            }
+        }
+
+        // 5. Full sensor check every 2 seconds
+        if last_sensor_check.elapsed() >= Duration::from_secs(2) {
+            let reading = platform::read_sensors();
+            last_sensor_check = Instant::now();
+
+            let eval = state.on_sensor_sample(elapsed, &reading);
+            if let Some(reason) = eval.stop {
+                break reason;
+            }
+
+            if show_live {
+                let elapsed_str = format_duration(elapsed);
+                let timer_part = match max_duration {
+                    Some(limit) => {
+                        let rem = limit.saturating_sub(elapsed);
+                        format!(" ({} left)", format_duration(rem))
+                    }
+                    None => String::new(),
+                };
+                let heat_warn = if eval.overheat_warning {
+                    " ⚠ HOT!"
+                } else {
+                    ""
+                };
+                print!(
+                    "\r\x1b[2K[{elapsed_str}{timer_part}] {}{heat_warn}",
+                    reading.format_short()
+                );
+                let _ = io::stdout().flush();
+                printed_status_line = true;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(250));
+    };
+
+    if show_live && printed_status_line {
+        println!();
+    }
+
+    // Always release inhibitors and restore power profile BEFORE suspending
+    guard.release();
+
+    let lid_closed_now = platform::read_lid_closed().unwrap_or(false);
+    let should_suspend = state.should_suspend_on_exit(&stop_reason, lid_closed_now);
+
+    match &stop_reason {
+        StopReason::Interrupted => {
+            if !cli.quiet {
+                println!(
+                    "agentleman stopped ({}): guards released and power profile restored.",
+                    format_duration(started.elapsed())
+                );
+            }
+        }
+        StopReason::Timeout => {
+            if !cli.quiet {
+                println!(
+                    "agentleman: duration limit reached ({}), guards released.",
+                    format_duration(started.elapsed())
+                );
+            }
+            if should_suspend {
+                platform::notify(
+                    "agentleman: time limit reached",
+                    "Lid is closed, suspending system.",
+                    false,
+                );
+                if let Err(e) = platform::suspend_system() {
+                    eprintln!("agentleman: suspend failed: {e}");
+                }
+            }
+        }
+        StopReason::CommandFinished(code) => {
+            if !cli.quiet {
+                eprintln!(
+                    "[agentleman] command finished (exit {code}, duration {}), guards released.",
+                    format_duration(started.elapsed())
+                );
+            }
+            if should_suspend {
+                platform::notify(
+                    "agentleman: command finished",
+                    &format!("Command exited with {code}. Lid is closed, suspending system."),
+                    false,
+                );
+                if let Err(e) = platform::suspend_system() {
+                    eprintln!("[agentleman] suspend failed: {e}");
+                }
+            }
+        }
+        StopReason::Overheat(temp) => {
+            let body = format!(
+                "CPU reached {temp:.1} °C (limit {:.0} °C). Guards released for safety.",
+                cli.max_temp
+            );
+            eprintln!("agentleman: THERMAL GUARD TRIPPED! {body}");
+            platform::notify("agentleman: thermal guard!", &body, true);
+            if should_suspend {
+                if let Err(e) = platform::suspend_system() {
+                    eprintln!("agentleman: suspend failed: {e}");
+                }
+            }
+        }
+        StopReason::LowBattery(pct) => {
+            let body = format!(
+                "Battery dropped to {pct}% (limit {}%). Guards released for safety.",
+                cli.min_battery
+            );
+            eprintln!("agentleman: BATTERY GUARD TRIPPED! {body}");
+            platform::notify("agentleman: battery guard!", &body, true);
+            if should_suspend {
+                if let Err(e) = platform::suspend_system() {
+                    eprintln!("agentleman: suspend failed: {e}");
+                }
+            }
+        }
+    }
+
+    ExitCode::from(stop_reason.exit_code())
+}
+
+fn print_status() {
+    let reading = platform::read_sensors();
+    println!("agentleman sensors:");
+    if let Some(t) = reading.temp_c {
+        let src = reading.temp_source.as_deref().unwrap_or("?");
+        println!("  Temp    : {t:.1} °C ({src})");
+    } else {
+        println!("  Temp    : unavailable");
+    }
+    if let Some(pct) = reading.battery_pct {
+        let st = reading.battery_status.as_deref().unwrap_or("?");
+        if let Some(w) = reading.power_watts {
+            println!("  Battery : {pct}% ({st}, {w:.1} W)");
+        } else {
+            println!("  Battery : {pct}% ({st})");
+        }
+    } else {
+        println!("  Battery : unavailable");
+    }
+    match reading.lid_closed {
+        Some(true) => println!("  Lid     : closed"),
+        Some(false) => println!("  Lid     : open"),
+        None => println!("  Lid     : unavailable"),
+    }
+    match reading.display_on {
+        Some(true) => {
+            let det = reading.display_detail.as_deref().unwrap_or("");
+            println!("  Display : on ({det})");
+        }
+        Some(false) => {
+            let det = reading.display_detail.as_deref().unwrap_or("");
+            println!("  Display : off ({det})");
+        }
+        None => println!("  Display : unavailable"),
+    }
+    if let Some(ref prof) = reading.power_profile {
+        println!("  Profile : {prof}");
+    }
+}
+
+fn run_lid_test(cli: &Cli) -> ExitCode {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let stop_flag = Arc::clone(&stop_flag);
+        let _ = ctrlc::set_handler(move || {
+            stop_flag.store(true, Ordering::SeqCst);
+        });
+    }
+
+    let wake_cfg = WakeConfig {
+        power_saver: !cli.no_power_saver,
+    };
+
+    let (guard, protection) = match WakeGuard::acquire(wake_cfg, "agentleman --test: lid-close test")
+    {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("agentleman --test: failed to acquire wake guard: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("agentleman --test active");
+    println!("  Guards  : {protection}");
+    println!(
+        "  Lock    : {}",
+        if cli.no_lock_on_lid {
+            "disabled"
+        } else {
+            "automatic on lid close"
+        }
+    );
+    for w in &protection.warnings {
+        println!("  Warning : {w}");
+    }
+
+    let initial_lid = platform::read_lid_closed();
+    if initial_lid.is_none() {
+        guard.release();
+        eprintln!("agentleman --test: unable to read lid state on this machine.");
+        return ExitCode::FAILURE;
+    }
+
+    println!();
+    if initial_lid == Some(true) {
+        println!("Lid already appears closed, waiting for it to open (Ctrl+C to abort)...");
+    } else {
+        println!("Close your laptop lid now (keep it closed for 10-30s), then open it again.");
+        println!("(Press Ctrl+C to cancel the test)");
+    }
+
+    // Phase 1: wait for lid to close (unless already closed)
+    let open_baseline = platform::read_sensors();
+    let mut open_watts = open_baseline.power_watts;
+    let mut locked_ok: Option<Result<(), String>> = None;
+
+    if initial_lid != Some(true) {
+        let mut last_baseline_sample = Instant::now();
+        loop {
+            if stop_flag.load(Ordering::SeqCst) {
+                guard.release();
+                println!("\nTest cancelled before lid closed, guards released.");
+                return ExitCode::SUCCESS;
+            }
+            if platform::read_lid_closed() == Some(true) {
+                if !cli.no_lock_on_lid {
+                    locked_ok = Some(platform::lock_screen());
+                }
+                break;
+            }
+            if last_baseline_sample.elapsed() >= Duration::from_secs(2) {
+                if let Some(w) = platform::read_sensors().power_watts {
+                    open_watts = Some(w);
+                }
+                last_baseline_sample = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // Phase 2: measure while lid is closed until it opens again
+    let closed_wall = SystemTime::now();
+    let closed_mono = Instant::now();
+    let mut last_tick_wall = closed_wall;
+
+    let start_reading = platform::read_sensors();
+    let mut tracker = LidTestTracker::new(cli.guard_config(None), &start_reading);
+    let mut last_sensor_sample = Instant::now() - Duration::from_secs(2);
+    let mut safety_abort: Option<StopReason> = None;
+
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            guard.release();
+            println!("\nTest cancelled, guards released.");
+            return ExitCode::SUCCESS;
+        }
+
+        let now_wall = SystemTime::now();
+        let wall_gap = now_wall
+            .duration_since(last_tick_wall)
+            .unwrap_or(Duration::ZERO);
+        last_tick_wall = now_wall;
+        tracker.record_heartbeat(wall_gap);
+
+        if platform::read_lid_closed() == Some(false) {
+            break;
+        }
+
+        let closed_elapsed = closed_mono.elapsed();
+        let (disp_on, disp_detail) = platform::read_internal_display();
+        tracker.record_display(closed_elapsed, disp_on, disp_detail);
+
+        if last_sensor_sample.elapsed() >= Duration::from_secs(1) {
+            let r = platform::read_sensors();
+            last_sensor_sample = Instant::now();
+            if let Some(reason) = tracker.record_sensor(closed_elapsed, &r) {
+                safety_abort = Some(reason);
+                break;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let awake_elapsed = closed_mono.elapsed();
+    let wall_elapsed = SystemTime::now()
+        .duration_since(closed_wall)
+        .unwrap_or(awake_elapsed);
+    let end_reading = platform::read_sensors();
+
+    guard.release();
+
+    if let Some(reason) = safety_abort {
+        let msg = match reason {
+            StopReason::Overheat(t) => {
+                format!("Thermal guard tripped ({t:.1} °C >= {:.0} °C)", cli.max_temp)
+            }
+            StopReason::LowBattery(pct) => {
+                format!("Battery guard tripped ({pct}% <= {}%)", cli.min_battery)
+            }
+            _ => "Safety guard tripped".to_string(),
+        };
+        eprintln!("\n⚠ agentleman --test aborted by safety guard: {msg}");
+        platform::notify("agentleman --test: safety guard!", &msg, true);
+        if !cli.no_suspend {
+            let _ = platform::suspend_system();
+        }
+        return ExitCode::from(reason.exit_code());
+    }
+
+    let report = tracker.finish(
+        awake_elapsed,
+        wall_elapsed,
+        end_reading.battery_pct,
+        open_watts,
+    );
+
+    println!();
+    if report.slept {
+        println!("FAIL: laptop appears to have suspended while the lid was closed.");
+    } else {
+        println!("PASS: laptop stayed awake the entire time the lid was closed.");
+    }
+    println!(
+        "  Lid closed : {:.1} s (awake {:.1} s, heartbeats {}, max gap {:.2} s)",
+        report.wall_elapsed.as_secs_f64(),
+        report.awake_elapsed.as_secs_f64(),
+        report.heartbeats,
+        report.max_tick_gap.as_secs_f64()
+    );
+    match locked_ok {
+        Some(Ok(())) => println!("  Screen lock: yes (locked when lid closed)"),
+        Some(Err(e)) => println!("  Screen lock: failed ({e})"),
+        None if cli.no_lock_on_lid => println!("  Screen lock: disabled (--no-lock-on-lid)"),
+        None => println!("  Screen lock: lid was already closed"),
+    }
+    if report.display_total_ticks > 0 {
+        let off_pct = (report.display_off_ticks * 100) / report.display_total_ticks;
+        let det = report
+            .closed_display_detail
+            .as_deref()
+            .map(|d| format!("; {d}"))
+            .unwrap_or_default();
+        if report.display_off_ticks == 0 {
+            let det_clean = report.closed_display_detail.as_deref().unwrap_or("?");
+            println!("  Panel      : WARNING stayed ON the entire time ({det_clean})");
+        } else if let Some(delay) = report.first_display_off_after {
+            println!(
+                "  Panel      : turned off {:.1} s after close (off {off_pct}% of time{det})",
+                delay.as_secs_f64()
+            );
+        } else {
+            println!("  Panel      : off {off_pct}% of time{det}");
+        }
+    } else {
+        println!("  Panel      : unable to read panel state");
+    }
+    if let Some(w) = report.closed_watts {
+        if let Some(open_w) = report.open_watts {
+            let diff = w.avg - open_w;
+            println!(
+                "  Power draw : open {open_w:.1} W -> closed avg {:.1} W (min {:.1} W, max {:.1} W, delta {diff:+.1} W)",
+                w.avg, w.min, w.max
+            );
+        } else {
+            println!(
+                "  Power draw : closed avg {:.1} W (min {:.1} W, max {:.1} W)",
+                w.avg, w.min, w.max
+            );
+        }
+    }
+    if let (Some((lo, hi)),) = (report.temp_range,) {
+        println!("  CPU temp   : min {lo:.1} °C / max {hi:.1} °C");
+    }
+    if let Some((b0, b1)) = report.battery_change {
+        let diff = b1 as i16 - b0 as i16;
+        println!("  Battery    : {b0}% -> {b1}% ({diff:+}%)");
+    }
+    if let Some(prof) = report.profile_during {
+        let after_prof = platform::read_sensors()
+            .power_profile
+            .unwrap_or_else(|| "?".to_string());
+        println!("  Profile    : {prof} (restored -> {after_prof})");
+    }
+    println!("  Guards     : released.");
+
+    if report.slept {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

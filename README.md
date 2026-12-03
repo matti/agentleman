@@ -1,0 +1,83 @@
+# agentleman
+
+**A gentleman carries his laptop closed.**
+
+![A gentleman carrying a closed Lenovo ThinkPad X1 Carbon past developers balancing open laptops](assets/agentleman.svg)
+
+`agentleman` is a lightweight Rust CLI that keeps your laptop awake with the lid closed so your background AI agents, builds, and long-running tasks can finish while you walk to a meeting or commute, protected by automatic screen locking, power-saver throttling, and thermal/battery safety guards.
+
+## Features
+
+- **Linux (systemd / GNOME):**
+  - Inhibits lid-switch suspend, sleep, and idle suspend (`systemd-logind` + `GNOME SessionManager`) without root privileges.
+  - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback).
+  - Holds the `power-saver` profile (`UPower.PowerProfiles.HoldProfile`) to reduce backpack heat and restores the previous profile on exit.
+  - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold (default `85 °C` for `15s`).
+  - **Battery guard:** releases inhibitors and suspends if the battery discharges to or below the threshold (default `15%`).
+  - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, the laptop suspends automatically.
+  - **Interactive verification:** `agentleman --test` lets you close and reopen your lid and prints a full report (awake time, clock drift, screen lock, internal display panel off state, wattage delta, CPU temperature, and battery delta).
+- **macOS:** compiles from the same codebase using `caffeinate`, `pmset`, and `ioreg`.
+
+## Usage
+
+```bash
+agentleman                     # stay awake until Ctrl+C
+agentleman --test              # close/open lid test with full telemetry report
+agentleman --for 2h            # stay awake for 2 hours, then suspend if lid is closed
+agentleman -- claude           # stay awake while an agent or command runs
+agentleman --status            # show current sensors (temp, battery, lid, display, profile)
+agentleman --help              # show all flags
+```
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--max-temp <C>` | `85.0` | Maximum CPU temperature in Celsius before suspending (`0` disables) |
+| `--temp-grace <SEC>` | `15` | Seconds CPU must remain at/above `--max-temp` before suspending |
+| `--min-battery <PCT>` | `15` | Minimum battery percentage while discharging before suspending (`0` disables) |
+| `--for <DURATION>` | none | Automatic time limit (examples: `30m`, `2h`, `1h30m`) |
+| `--no-power-saver` | off | Do not hold the `power-saver` profile |
+| `--no-lock-on-lid` | off | Do not lock the screen automatically when the lid closes |
+| `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
+| `--status` | off | Print current sensor readings and exit |
+| `--test` | off | Run interactive lid-close verification test |
+| `-q, --quiet` | off | Suppress live status bar |
+
+### Exit codes
+
+- `0`: Stopped normally (`Ctrl+C`, `--for` timeout, or wrapped command exited `0`)
+- `2`: Invalid CLI arguments (such as malformed `--for` duration)
+- `3`: Thermal guard tripped
+- `4`: Battery guard tripped
+- `127`: Wrapped command failed to start
+- `<code & 0xff>`: Exit code of wrapped command
+
+## Installation
+
+### From source (Rust / Cargo)
+
+```bash
+cargo install --git https://github.com/matti/agentleman
+```
+
+Or build locally:
+
+```bash
+git clone https://github.com/matti/agentleman.git
+cd agentleman
+cargo build --release
+install -Dm755 target/release/agentleman ~/.local/bin/agentleman
+```
+
+### Linux via Podman (no host Rust toolchain required)
+
+```bash
+podman build -t agentleman-builder .
+podman run --rm -v "$PWD:/src:Z" agentleman-builder cargo build --release
+install -Dm755 target/release/agentleman ~/.local/bin/agentleman
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

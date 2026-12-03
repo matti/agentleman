@@ -1,0 +1,22 @@
+[package]
+name = "agentleman"
+version = "0.1.0"
+edition = "2024"
+description = "Keep your laptop awake with the lid closed for background agents, with thermal, battery, and lock-screen guards"
+license = "MIT"
+repository = "https://github.com/matti/agentleman"
+readme = "README.md"
+keywords = ["laptop", "lid", "sleep", "inhibit", "agents"]
+categories = ["command-line-utilities", "os::linux-apis"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = { version = "3.4", features = ["termination"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
