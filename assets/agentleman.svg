@@ -66,22 +66,49 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
-    /* Gentleman glides across the entire hallway; base position is centered (x=425) for static and reduced-motion views */
+    /* Gentleman strides briskly across the hallway (110 px/s, 10s per lap); base x=425 */
     .gentleman-track {
       transform: translateX(0px);
-      animation: gent-walk-across 12s linear infinite;
+      animation: gent-walk-across 10s linear infinite;
     }
     @keyframes gent-walk-across {
-      0%     { transform: translateX(0px); opacity: 1; }
-      48.6%  { transform: translateX(535px); opacity: 1; }
-      48.7%  { transform: translateX(535px); opacity: 0; }
-      48.8%  { transform: translateX(-565px); opacity: 0; }
-      49.0%  { transform: translateX(-565px); opacity: 1; }
-      100%   { transform: translateX(0px); opacity: 1; }
+      0%      { transform: translateX(0px); opacity: 1; }
+      48.64%  { transform: translateX(535px); opacity: 1; }
+      48.68%  { transform: translateX(535px); opacity: 0; }
+      48.72%  { transform: translateX(-565px); opacity: 0; }
+      48.76%  { transform: translateX(-565px); opacity: 1; }
+      100%    { transform: translateX(0px); opacity: 1; }
+    }
+
+    /* Open-laptop walkers inch along painfully slowly (27.5 px/s, 40s per lap, 4x slower) */
+    .walker1-track {
+      transform: translateX(0px);
+      animation: walker1-creep 40s linear infinite;
+    }
+    @keyframes walker1-creep {
+      0%      { transform: translateX(0px); opacity: 1; }
+      71.36%  { transform: translateX(785px); opacity: 1; }
+      71.40%  { transform: translateX(785px); opacity: 0; }
+      71.45%  { transform: translateX(-315px); opacity: 0; }
+      71.50%  { transform: translateX(-315px); opacity: 1; }
+      100%    { transform: translateX(0px); opacity: 1; }
+    }
+
+    .walker2-track {
+      transform: translateX(0px);
+      animation: walker2-creep 40s linear infinite;
+    }
+    @keyframes walker2-creep {
+      0%      { transform: translateX(0px); opacity: 1; }
+      28.18%  { transform: translateX(310px); opacity: 1; }
+      28.22%  { transform: translateX(310px); opacity: 0; }
+      28.27%  { transform: translateX(-790px); opacity: 0; }
+      28.32%  { transform: translateX(-790px); opacity: 1; }
+      100%    { transform: translateX(0px); opacity: 1; }
     }
 
     .gent-bob {
-      animation: gent-bob 0.6s ease-in-out infinite;
+      animation: gent-bob 0.55s ease-in-out infinite;
     }
     @keyframes gent-bob {
       0%, 100% { transform: translateY(0px); }
@@ -90,50 +117,48 @@
 
     .gent-leg-l {
       transform-origin: 0px 0px;
-      animation: leg-swing-a 0.6s ease-in-out infinite;
+      animation: leg-swing-a 0.55s ease-in-out infinite;
     }
     .gent-leg-r {
       transform-origin: 0px 0px;
-      animation: leg-swing-b 0.6s ease-in-out infinite;
+      animation: leg-swing-b 0.55s ease-in-out infinite;
     }
     @keyframes leg-swing-a {
-      0%, 100% { transform: rotate(18deg); }
-      50%      { transform: rotate(-18deg); }
+      0%, 100% { transform: rotate(20deg); }
+      50%      { transform: rotate(-20deg); }
     }
     @keyframes leg-swing-b {
-      0%, 100% { transform: rotate(-18deg); }
-      50%      { transform: rotate(18deg); }
+      0%, 100% { transform: rotate(-20deg); }
+      50%      { transform: rotate(20deg); }
     }
 
-    /* Open-laptop walkers: nervous shuffle and laptop wobble */
+    /* Open-laptop walkers: slow cautious steps and nervous laptop wobble */
     .walker1-bob {
-      animation: nervous-shuffle 0.85s ease-in-out infinite;
+      animation: cautious-bob 1.4s ease-in-out infinite;
     }
     .walker2-bob {
-      animation: nervous-shuffle 0.95s ease-in-out infinite 0.3s;
+      animation: cautious-bob 1.5s ease-in-out infinite 0.5s;
     }
-    @keyframes nervous-shuffle {
-      0%, 100% { transform: translate(0px, 0px); }
-      25%      { transform: translate(1.5px, -1.5px); }
-      50%      { transform: translate(3px, 0px); }
-      75%      { transform: translate(1.5px, -1.5px); }
+    @keyframes cautious-bob {
+      0%, 100% { transform: translateY(0px); }
+      50%      { transform: translateY(-1.6px); }
     }
 
     .shuffle-leg-a {
       transform-origin: 0px 0px;
-      animation: tiny-step-a 0.85s ease-in-out infinite;
+      animation: tiny-step-a 1.4s ease-in-out infinite;
     }
     .shuffle-leg-b {
       transform-origin: 0px 0px;
-      animation: tiny-step-b 0.85s ease-in-out infinite;
+      animation: tiny-step-b 1.4s ease-in-out infinite;
     }
     @keyframes tiny-step-a {
-      0%, 100% { transform: rotate(6deg); }
-      50%      { transform: rotate(-6deg); }
+      0%, 100% { transform: rotate(9deg); }
+      50%      { transform: rotate(-9deg); }
     }
     @keyframes tiny-step-b {
-      0%, 100% { transform: rotate(-6deg); }
-      50%      { transform: rotate(6deg); }
+      0%, 100% { transform: rotate(-9deg); }
+      50%      { transform: rotate(9deg); }
     }
 
     .laptop-wobble {
@@ -209,55 +234,56 @@
       100% { transform: translate(-28px, -14px); opacity: 0; }
     }
 
-    /* Speech bubble choreography synced to Gentleman's 12s cycle */
+    /* Speech bubble choreography synced to the 13.3333s relative overtaking period (40s / 3) */
+    /* Walker 1 overtaken at 77.3% of each relative cycle */
     .w1-shock {
       opacity: 1;
-      animation: w1-shock-anim 12s linear infinite;
+      animation: w1-shock-anim 13.3333s linear infinite;
     }
     @keyframes w1-shock-anim {
-      0%, 11%   { opacity: 1; }
-      13%, 82%  { opacity: 0; }
-      84%, 100% { opacity: 1; }
+      0%, 18%   { opacity: 1; }
+      20%, 76%  { opacity: 0; }
+      78%, 100% { opacity: 1; }
     }
     .w1-worry {
       opacity: 0;
-      animation: w1-worry-anim 12s linear infinite;
+      animation: w1-worry-anim 13.3333s linear infinite;
     }
     @keyframes w1-worry-anim {
-      0%, 13%   { opacity: 0; }
-      15%, 80%  { opacity: 1; }
-      82%, 100% { opacity: 0; }
+      0%, 20%   { opacity: 0; }
+      22%, 74%  { opacity: 1; }
+      76%, 100% { opacity: 0; }
     }
 
+    /* Walker 2 overtaken at 20.5% of each relative cycle */
     .w2-worry {
       opacity: 1;
-      animation: w2-worry-anim 12s linear infinite;
+      animation: w2-worry-anim 13.3333s linear infinite;
     }
     @keyframes w2-worry-anim {
       0%, 18%   { opacity: 1; }
-      20%, 44%  { opacity: 0; }
-      46%, 100% { opacity: 1; }
+      20%, 52%  { opacity: 0; }
+      54%, 100% { opacity: 1; }
     }
     .w2-shock {
       opacity: 0;
-      animation: w2-shock-anim 12s linear infinite;
+      animation: w2-shock-anim 13.3333s linear infinite;
     }
     @keyframes w2-shock-anim {
       0%, 20%   { opacity: 0; }
-      22%, 42%  { opacity: 1; }
-      44%, 100% { opacity: 0; }
+      22%, 50%  { opacity: 1; }
+      52%, 100% { opacity: 0; }
     }
 
+    /* Gentleman greets each walker as he breezes past */
     .gent-speech {
       opacity: 1;
-      animation: gent-speech-anim 12s linear infinite;
+      animation: gent-speech-anim 13.3333s linear infinite;
     }
     @keyframes gent-speech-anim {
-      0%, 14%   { opacity: 1; }
-      16%, 22%  { opacity: 0; }
-      24%, 38%  { opacity: 1; }
-      40%, 82%  { opacity: 0; }
-      84%, 100% { opacity: 1; }
+      0%, 36%   { opacity: 1; }
+      38%, 74%  { opacity: 0; }
+      76%, 100% { opacity: 1; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -318,8 +344,9 @@
     <rect x="6" y="224" width="868" height="52" fill="url(#floor-grad)"/>
     <line x1="6" y1="224" x2="874" y2="224" stroke="#94a3b8" stroke-width="1.5"/>
 
-    <!-- ==================== WALKER 1 (LEFT, OPEN LAPTOP) ==================== -->
+    <!-- ==================== WALKER 1 (LEFT, OPEN LAPTOP, SLOW CREEP) ==================== -->
     <g transform="translate(175, 112)">
+      <g class="walker1-track">
       <!-- Ground shadow -->
       <ellipse cx="14" cy="138" rx="34" ry="6" fill="#475569" opacity="0.25"/>
 
@@ -400,10 +427,12 @@
         <path d="M10 46 L19 73 L49 74" fill="none" stroke="#64748b" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
         <circle cx="51" cy="74" r="4.5" fill="#fed7aa"/>
       </g>
+      </g>
     </g>
 
-    <!-- ==================== WALKER 2 (RIGHT, OPEN LAPTOP) ==================== -->
+    <!-- ==================== WALKER 2 (RIGHT, OPEN LAPTOP, SLOW CREEP) ==================== -->
     <g transform="translate(650, 112)">
+      <g class="walker2-track">
       <!-- Ground shadow -->
       <ellipse cx="14" cy="138" rx="34" ry="6" fill="#475569" opacity="0.25"/>
 
@@ -472,6 +501,7 @@
         <!-- Front arm bent at elbow, carrying the laptop base from underneath -->
         <path d="M10 46 L19 73 L49 74" fill="none" stroke="#0f766e" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
         <circle cx="51" cy="74" r="4.5" fill="#f5cba7"/>
+      </g>
       </g>
     </g>
 
