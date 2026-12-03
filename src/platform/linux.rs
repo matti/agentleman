@@ -1,12 +1,22 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedValue, Value};
 
-use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
+use crate::state::{PwmStep, compute_blink_on, compute_breathe_step};
+
+const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
+const LID_LED_DIR: &str = "/sys/class/leds/tpacpi::lid_logo_dot";
+const IBM_LED_PROC: &str = "/proc/acpi/ibm/led";
 
 struct PowerProfileHold {
     dest: &'static str,
@@ -15,12 +25,40 @@ struct PowerProfileHold {
     cookie: u32,
 }
 
+enum LidLedGuard {
+    HardwareBlink {
+        initial_on: bool,
+    },
+    Thread {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    },
+}
+
+impl LidLedGuard {
+    fn stop(&mut self) {
+        match self {
+            LidLedGuard::HardwareBlink { initial_on } => {
+                let cmd = if *initial_on { "10 on\n" } else { "10 off\n" };
+                let _ = fs::write(IBM_LED_PROC, cmd);
+            }
+            LidLedGuard::Thread { stop, handle } => {
+                stop.store(true, Ordering::SeqCst);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+}
+
 pub struct WakeGuard {
     system_conn: Option<Connection>,
     session_conn: Option<Connection>,
     _login_inhibit_fd: Option<OwnedFd>,
     gnome_inhibit_cookie: Option<u32>,
     power_profile_hold: Option<PowerProfileHold>,
+    lid_led_guard: Option<LidLedGuard>,
     released: bool,
 }
 
@@ -87,12 +125,27 @@ impl WakeGuard {
             }
         }
 
+        // 4. ThinkPad lid logo dot LED pulse (best-effort; silently skipped if hardware absent)
+        let mut lid_led_guard = None;
+        if cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir() {
+            match start_lid_led(cfg.lid_led) {
+                Ok((led_guard, label)) => {
+                    lid_led_guard = Some(led_guard);
+                    summary.push(label);
+                }
+                Err(e) => {
+                    warnings.push(format!("Could not pulse ThinkPad lid LED: {e}"));
+                }
+            }
+        }
+
         let guard = Self {
             system_conn: Some(system_conn),
             session_conn,
             _login_inhibit_fd: Some(login_fd),
             gnome_inhibit_cookie: gnome_cookie,
             power_profile_hold,
+            lid_led_guard,
             released: false,
         };
 
@@ -108,6 +161,10 @@ impl WakeGuard {
             return;
         }
         self.released = true;
+
+        if let Some(mut led) = self.lid_led_guard.take() {
+            led.stop();
+        }
 
         if let (Some(conn), Some(hold)) =
             (self.system_conn.as_ref(), self.power_profile_hold.take())
@@ -190,12 +247,205 @@ fn hold_power_saver(conn: &Connection, reason: &str) -> Result<PowerProfileHold,
     Err(last_err)
 }
 
+enum LedWriter {
+    Sysfs(File),
+    Logind(Connection),
+}
+
+impl LedWriter {
+    fn set(&self, value: u32) -> Result<(), String> {
+        match self {
+            LedWriter::Sysfs(file) => {
+                let text = value.to_string();
+                file.write_at(text.as_bytes(), 0)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            LedWriter::Logind(conn) => set_led_brightness_logind(conn, value),
+        }
+    }
+
+    fn is_sysfs(&self) -> bool {
+        matches!(self, LedWriter::Sysfs(_))
+    }
+}
+
+fn set_led_brightness_logind(conn: &Connection, value: u32) -> Result<(), String> {
+    conn.call_method(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1/session/auto",
+        Some("org.freedesktop.login1.Session"),
+        "SetBrightness",
+        &("leds", LID_LED_NAME, value),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String), String> {
+    let dir = Path::new(LID_LED_DIR);
+    let max_brightness = fs::read_to_string(dir.join("max_brightness"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(255);
+    let initial_brightness = fs::read_to_string(dir.join("brightness"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(max_brightness);
+
+    // Hardware blink via /proc/acpi/ibm/led when Blink is requested and writable (0% CPU)
+    if mode == LidLedMode::Blink && fs::write(IBM_LED_PROC, "10 blink\n").is_ok() {
+        return Ok((
+            LidLedGuard::HardwareBlink {
+                initial_on: initial_brightness > 0,
+            },
+            "lid-led (hw blink)".to_string(),
+        ));
+    }
+
+    // Prefer direct sysfs write if permitted (root or udev rule), else rootless logind SetBrightness
+    let writer = match OpenOptions::new().write(true).open(dir.join("brightness")) {
+        Ok(file) => LedWriter::Sysfs(file),
+        Err(_) => {
+            let conn = Connection::system()
+                .map_err(|e| format!("system D-Bus connection failed: {e}"))?;
+            // Verify SetBrightness works in the current session before spawning the thread
+            set_led_brightness_logind(&conn, initial_brightness)
+                .map_err(|e| format!("logind SetBrightness failed: {e}"))?;
+            LedWriter::Logind(conn)
+        }
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::Builder::new()
+        .name("lid-led".to_string())
+        .spawn(move || {
+            run_lid_led_loop(writer, mode, max_brightness, initial_brightness, stop_bg);
+        })
+        .map_err(|e| format!("failed to spawn lid-led thread: {e}"))?;
+
+    Ok((
+        LidLedGuard::Thread {
+            stop,
+            handle: Some(handle),
+        },
+        format!("lid-led ({})", mode.as_str()),
+    ))
+}
+
+fn run_lid_led_loop(
+    writer: LedWriter,
+    mode: LidLedMode,
+    max_brightness: u32,
+    initial_brightness: u32,
+    stop: Arc<AtomicBool>,
+) {
+    let started = Instant::now();
+    let mut current_on: Option<bool> = None;
+
+    let set_state = |on: bool, current: &mut Option<bool>| -> bool {
+        if *current == Some(on) {
+            return true;
+        }
+        let val = if on { max_brightness } else { 0 };
+        if writer.set(val).is_ok() {
+            *current = Some(on);
+            true
+        } else {
+            false
+        }
+    };
+
+    match mode {
+        LidLedMode::Breathe => {
+            let breath_period = Duration::from_millis(2600);
+            let (pwm_period, min_pulse) = if writer.is_sysfs() {
+                (Duration::from_millis(10), Duration::from_micros(800))
+            } else {
+                (Duration::from_millis(14), Duration::from_micros(1400))
+            };
+
+            while !stop.load(Ordering::Relaxed) {
+                match compute_breathe_step(started.elapsed(), breath_period, pwm_period, min_pulse)
+                {
+                    PwmStep::HoldOff(d) => {
+                        if !set_state(false, &mut current_on) {
+                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            continue;
+                        }
+                        thread::sleep(d);
+                    }
+                    PwmStep::HoldOn(d) => {
+                        if !set_state(true, &mut current_on) {
+                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            continue;
+                        }
+                        thread::sleep(d);
+                    }
+                    PwmStep::Pulse { on, off } => {
+                        if !set_state(true, &mut current_on) {
+                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            continue;
+                        }
+                        thread::sleep(on);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !set_state(false, &mut current_on) {
+                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            continue;
+                        }
+                        thread::sleep(off);
+                    }
+                }
+            }
+        }
+        LidLedMode::Blink => {
+            let cycle = Duration::from_millis(1600);
+            while !stop.load(Ordering::Relaxed) {
+                let on = compute_blink_on(started.elapsed(), cycle);
+                if !set_state(on, &mut current_on) {
+                    sleep_interruptible(Duration::from_millis(500), &stop);
+                    continue;
+                }
+                sleep_interruptible(Duration::from_millis(50), &stop);
+            }
+        }
+        LidLedMode::Off => {}
+    }
+
+    // Restore original LED brightness before returning
+    let _ = writer.set(initial_brightness);
+}
+
+fn sleep_interruptible(total: Duration, stop: &AtomicBool) {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        let step = (end - now).min(Duration::from_millis(40));
+        thread::sleep(step);
+    }
+}
+
+fn read_lid_led_on() -> Option<bool> {
+    let raw = fs::read_to_string(Path::new(LID_LED_DIR).join("brightness")).ok()?;
+    let val = raw.trim().parse::<u32>().ok()?;
+    Some(val > 0)
+}
+
 pub fn read_sensors() -> SensorReading {
     let (temp_c, temp_source) = read_temperature();
     let (battery_pct, battery_status, power_watts) = read_battery();
     let lid_closed = read_lid_closed();
     let (display_on, display_detail) = read_internal_display();
     let power_profile = read_power_profile();
+    let lid_led_on = read_lid_led_on();
 
     SensorReading {
         temp_c,
@@ -207,6 +457,7 @@ pub fn read_sensors() -> SensorReading {
         display_on,
         display_detail,
         power_profile,
+        lid_led_on,
     }
 }
 

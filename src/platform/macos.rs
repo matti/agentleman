@@ -73,6 +73,7 @@ pub fn read_sensors() -> SensorReading {
         display_on: None,
         display_detail: None,
         power_profile: None,
+        lid_led_on: None,
     }
 }
 

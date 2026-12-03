@@ -1,6 +1,53 @@
+use std::f64::consts::PI;
 use std::time::Duration;
 
 use crate::common::SensorReading;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PwmStep {
+    HoldOff(Duration),
+    HoldOn(Duration),
+    Pulse { on: Duration, off: Duration },
+}
+
+/// Computes a single gamma-corrected software PWM slice for a smooth breathing LED.
+/// Uses `sin^4(pi * phase)` so perceived brightness rises and fades smoothly while
+/// minimizing toggles near full-off and full-on.
+pub fn compute_breathe_step(
+    elapsed: Duration,
+    breath_period: Duration,
+    pwm_period: Duration,
+    min_pulse: Duration,
+) -> PwmStep {
+    let period_s = breath_period.as_secs_f64();
+    if period_s <= 0.0 || pwm_period.is_zero() {
+        return PwmStep::HoldOff(pwm_period);
+    }
+
+    let phase = (elapsed.as_secs_f64() % period_s) / period_s;
+    let wave = 0.5 - 0.5 * (2.0 * PI * phase).cos();
+    let duty = (wave * wave).clamp(0.0, 1.0);
+
+    let on = Duration::from_secs_f64(pwm_period.as_secs_f64() * duty);
+    let off = pwm_period.saturating_sub(on);
+
+    if on < min_pulse {
+        PwmStep::HoldOff(pwm_period)
+    } else if off < min_pulse {
+        PwmStep::HoldOn(pwm_period)
+    } else {
+        PwmStep::Pulse { on, off }
+    }
+}
+
+/// Computes whether a simple blinking LED should be on at `elapsed` within `cycle`.
+pub fn compute_blink_on(elapsed: Duration, cycle: Duration) -> bool {
+    let cycle_ms = cycle.as_millis();
+    if cycle_ms == 0 {
+        return false;
+    }
+    (elapsed.as_millis() % cycle_ms) < (cycle_ms / 2)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
@@ -465,5 +512,43 @@ mod tests {
             Some(7.5),
         );
         assert!(report_slept.slept);
+    }
+
+    #[test]
+    fn breathe_pwm_step_curves_from_off_to_on_and_back() {
+        let breath = Duration::from_millis(2400);
+        let pwm = Duration::from_millis(14);
+        let min_pulse = Duration::from_micros(1400);
+
+        // At t=0 (bottom of cosine), LED holds off
+        assert_eq!(
+            compute_breathe_step(Duration::ZERO, breath, pwm, min_pulse),
+            PwmStep::HoldOff(pwm)
+        );
+
+        // At peak (t=1200ms), LED holds full on
+        assert_eq!(
+            compute_breathe_step(Duration::from_millis(1200), breath, pwm, min_pulse),
+            PwmStep::HoldOn(pwm)
+        );
+
+        // At quarter period (t=600ms), wave = 0.5, gamma duty = 0.25 -> pulse ~3.5ms on / ~10.5ms off
+        match compute_breathe_step(Duration::from_millis(600), breath, pwm, min_pulse) {
+            PwmStep::Pulse { on, off } => {
+                assert!(on >= Duration::from_millis(3) && on <= Duration::from_millis(4));
+                assert_eq!(on + off, pwm);
+            }
+            other => panic!("expected Pulse at quarter period, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blink_phase_toggles_cleanly() {
+        let cycle = Duration::from_millis(1600);
+        assert!(compute_blink_on(Duration::from_millis(0), cycle));
+        assert!(compute_blink_on(Duration::from_millis(799), cycle));
+        assert!(!compute_blink_on(Duration::from_millis(800), cycle));
+        assert!(!compute_blink_on(Duration::from_millis(1599), cycle));
+        assert!(compute_blink_on(Duration::from_millis(1600), cycle));
     }
 }

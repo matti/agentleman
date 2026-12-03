@@ -9,11 +9,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
-use common::{WakeConfig, format_duration, parse_duration};
+use common::{LidLedMode, WakeConfig, format_duration, parse_duration};
 use platform::WakeGuard;
 use state::{GuardConfig, GuardState, LidTestTracker, StopReason};
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliLidLedMode {
+    /// Smooth PWM breathing pulse (default on ThinkPads)
+    Breathe,
+    /// Simple on/off blink (uses hardware EC blink if writable, else low-CPU D-Bus)
+    Blink,
+    /// Do not touch the lid LED
+    Off,
+}
+
+impl From<CliLidLedMode> for LidLedMode {
+    fn from(m: CliLidLedMode) -> Self {
+        match m {
+            CliLidLedMode::Breathe => LidLedMode::Breathe,
+            CliLidLedMode::Blink => LidLedMode::Blink,
+            CliLidLedMode::Off => LidLedMode::Off,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -49,6 +69,10 @@ struct Cli {
     /// Do not suspend after a safety trip, timeout, or finished command (only release inhibitors)
     #[arg(long)]
     no_suspend: bool,
+
+    /// ThinkPad lid logo dot LED mode while active (ignored if hardware is absent)
+    #[arg(long, value_enum, default_value_t = CliLidLedMode::Breathe)]
+    lid_led: CliLidLedMode,
 
     /// Print current sensor readings and exit
     #[arg(long)]
@@ -132,6 +156,7 @@ fn main() -> ExitCode {
 
     let wake_cfg = WakeConfig {
         power_saver: !cli.no_power_saver,
+        lid_led: cli.lid_led.into(),
     };
 
     let (guard, protection) = match WakeGuard::acquire(wake_cfg, &why) {
@@ -420,6 +445,12 @@ fn print_status() {
     if let Some(ref prof) = reading.power_profile {
         println!("  Profile : {prof}");
     }
+    if let Some(on) = reading.lid_led_on {
+        println!(
+            "  Lid LED : {} (tpacpi::lid_logo_dot)",
+            if on { "on" } else { "off" }
+        );
+    }
 }
 
 fn run_lid_test(cli: &Cli) -> ExitCode {
@@ -433,6 +464,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
 
     let wake_cfg = WakeConfig {
         power_saver: !cli.no_power_saver,
+        lid_led: cli.lid_led.into(),
     };
 
     let (guard, protection) = match WakeGuard::acquire(wake_cfg, "agentleman --test: lid-close test")

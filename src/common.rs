@@ -12,6 +12,7 @@ pub struct SensorReading {
     pub display_on: Option<bool>,
     pub display_detail: Option<String>,
     pub power_profile: Option<String>,
+    pub lid_led_on: Option<bool>,
 }
 
 impl SensorReading {
@@ -61,9 +62,27 @@ impl SensorReading {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LidLedMode {
+    Breathe,
+    Blink,
+    Off,
+}
+
+impl LidLedMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LidLedMode::Breathe => "breathe",
+            LidLedMode::Blink => "blink",
+            LidLedMode::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WakeConfig {
     pub power_saver: bool,
+    pub lid_led: LidLedMode,
 }
 
 #[derive(Debug)]
