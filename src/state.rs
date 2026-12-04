@@ -82,8 +82,10 @@ impl StopReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LidAction {
     None,
-    LockScreen,
-    WakeUnlockPrompt,
+    /// Lid transitioned open -> closed: engage closed-lid protections and optionally lock screen.
+    EnteredClosed { lock_screen: bool },
+    /// Lid transitioned closed -> open: disengage closed-lid protections and optionally wake prompt.
+    EnteredOpen { wake_prompt: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,14 +123,25 @@ impl GuardState {
         }
     }
 
-    /// Processes a lid sensor reading and returns the action to perform:
-    /// - `LockScreen` on open -> closed (when `lock_on_lid` is enabled)
-    /// - `WakeUnlockPrompt` on closed -> open (when `wake_prompt_on_open` is enabled)
+    /// Returns whether closed-lid protections (power-saver, lid LED, thermal/battery
+    /// guards) should currently be engaged. Defaults to `true` if the lid sensor is
+    /// unavailable (`None`) so safety guards still protect hardware without a lid switch.
+    pub fn is_closed_lid_engaged(&self) -> bool {
+        self.last_lid_closed.unwrap_or(true)
+    }
+
+    /// Processes a lid sensor reading and returns any closed/open transition action.
     pub fn on_lid_reading(&mut self, lid_closed: Option<bool>) -> LidAction {
         let action = match (self.last_lid_closed, lid_closed) {
-            (Some(false), Some(true)) if self.config.lock_on_lid => LidAction::LockScreen,
-            (Some(true), Some(false)) if self.config.wake_prompt_on_open => {
-                LidAction::WakeUnlockPrompt
+            (Some(false), Some(true)) => LidAction::EnteredClosed {
+                lock_screen: self.config.lock_on_lid,
+            },
+            (Some(true), Some(false)) => {
+                // Reset overheat grace timer when the lid is opened again
+                self.overheat_since = None;
+                LidAction::EnteredOpen {
+                    wake_prompt: self.config.wake_prompt_on_open,
+                }
             }
             _ => LidAction::None,
         };
@@ -147,6 +160,8 @@ impl GuardState {
     }
 
     /// Evaluates thermal and battery safety thresholds for the latest sensor sample.
+    /// Thermal and battery guards only trip while the lid is closed (or unknown),
+    /// so starting or using the laptop with the lid open will not suspend unexpectedly.
     pub fn on_sensor_sample(
         &mut self,
         elapsed: Duration,
@@ -156,6 +171,16 @@ impl GuardState {
             return GuardEvaluation {
                 stop: Some(StopReason::Timeout),
                 overheat_warning: self.overheat_since.is_some(),
+            };
+        }
+
+        // Only enforce thermal and battery suspend guards when closed-lid mode is engaged
+        let engaged = reading.lid_closed.or(self.last_lid_closed).unwrap_or(true);
+        if !engaged {
+            self.overheat_since = None;
+            return GuardEvaluation {
+                stop: None,
+                overheat_warning: false,
             };
         }
 
@@ -399,31 +424,77 @@ mod tests {
     }
 
     #[test]
-    fn lid_transitions_trigger_lock_on_close_and_wake_prompt_on_open() {
+    fn lid_transitions_trigger_closed_and_open_actions() {
         let mut state = GuardState::new(default_config(), Some(false));
+        assert!(!state.is_closed_lid_engaged());
         assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
-        assert_eq!(state.on_lid_reading(Some(true)), LidAction::LockScreen);
-        // Staying closed does not re-trigger lock
+        assert_eq!(
+            state.on_lid_reading(Some(true)),
+            LidAction::EnteredClosed { lock_screen: true }
+        );
+        assert!(state.is_closed_lid_engaged());
+        // Staying closed does not re-trigger
         assert_eq!(state.on_lid_reading(Some(true)), LidAction::None);
-        // Opening lid triggers wake unlock prompt
+        // Opening lid disengages closed-lid mode and wakes unlock prompt
         assert_eq!(
             state.on_lid_reading(Some(false)),
-            LidAction::WakeUnlockPrompt
+            LidAction::EnteredOpen { wake_prompt: true }
         );
+        assert!(!state.is_closed_lid_engaged());
         // Staying open does not re-trigger
         assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
-        // Closing again triggers lock again
-        assert_eq!(state.on_lid_reading(Some(true)), LidAction::LockScreen);
+        // Closing again triggers EnteredClosed again
+        assert_eq!(
+            state.on_lid_reading(Some(true)),
+            LidAction::EnteredClosed { lock_screen: true }
+        );
     }
 
     #[test]
-    fn lid_lock_and_wake_prompt_can_be_disabled() {
+    fn lid_lock_and_wake_prompt_flags_are_respected() {
         let mut cfg = default_config();
         cfg.lock_on_lid = false;
         cfg.wake_prompt_on_open = false;
         let mut state = GuardState::new(cfg, Some(false));
-        assert_eq!(state.on_lid_reading(Some(true)), LidAction::None);
-        assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
+        assert_eq!(
+            state.on_lid_reading(Some(true)),
+            LidAction::EnteredClosed { lock_screen: false }
+        );
+        assert_eq!(
+            state.on_lid_reading(Some(false)),
+            LidAction::EnteredOpen { wake_prompt: false }
+        );
+    }
+
+    #[test]
+    fn safety_guards_do_not_trip_while_lid_is_open() {
+        let mut state = GuardState::new(default_config(), Some(false));
+
+        // Low battery and high temp while lid is open should NOT suspend
+        let hot_low = SensorReading {
+            temp_c: Some(95.0),
+            battery_pct: Some(10),
+            battery_status: Some("Discharging".to_string()),
+            lid_closed: Some(false),
+            ..SensorReading::default()
+        };
+        let ev = state.on_sensor_sample(Duration::from_secs(0), &hot_low);
+        assert_eq!(ev.stop, None);
+        assert!(!ev.overheat_warning);
+        let ev = state.on_sensor_sample(Duration::from_secs(30), &hot_low);
+        assert_eq!(ev.stop, None);
+        assert!(!ev.overheat_warning);
+
+        // Once the lid closes, battery guard trips immediately
+        assert_eq!(
+            state.on_lid_reading(Some(true)),
+            LidAction::EnteredClosed { lock_screen: true }
+        );
+        let mut closed_low = hot_low.clone();
+        closed_low.temp_c = Some(60.0);
+        closed_low.lid_closed = Some(true);
+        let ev = state.on_sensor_sample(Duration::from_secs(32), &closed_low);
+        assert_eq!(ev.stop, Some(StopReason::LowBattery(10)));
     }
 
     #[test]

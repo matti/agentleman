@@ -55,19 +55,22 @@ impl LidLedGuard {
 }
 
 pub struct WakeGuard {
+    cfg: WakeConfig,
+    why: String,
     system_conn: Option<Connection>,
     session_conn: Option<Connection>,
     _login_inhibit_fd: Option<OwnedFd>,
     gnome_inhibit_cookie: Option<u32>,
     power_profile_hold: Option<PowerProfileHold>,
     lid_led_guard: Option<LidLedGuard>,
+    closed_lid_engaged: bool,
     released: bool,
 }
 
 impl WakeGuard {
     pub fn acquire(cfg: WakeConfig, why: &str) -> Result<(Self, ActiveProtection), String> {
         let mut summary = Vec::new();
-        let mut warnings = Vec::new();
+        let warnings = Vec::new();
 
         let system_conn = Connection::system()
             .map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
@@ -113,26 +116,50 @@ impl WakeGuard {
             }
         }
 
-        // 3. Power profile hold ("power-saver") to reduce heat while carrying the laptop closed
-        let mut power_profile_hold = None;
-        if cfg.power_saver {
-            match hold_power_saver(&system_conn, why) {
-                Ok(hold) => {
-                    power_profile_hold = Some(hold);
-                    summary.push("power-saver".to_string());
-                }
-                Err(e) => {
-                    warnings.push(format!("Could not enable power-saver profile: {e}"));
+        let guard = Self {
+            cfg,
+            why: why.to_string(),
+            system_conn: Some(system_conn),
+            session_conn,
+            _login_inhibit_fd: Some(login_fd),
+            gnome_inhibit_cookie: gnome_cookie,
+            power_profile_hold: None,
+            lid_led_guard: None,
+            closed_lid_engaged: false,
+            released: false,
+        };
+
+        Ok((guard, ActiveProtection { summary, warnings }))
+    }
+
+    /// Engages closed-lid protections (power-saver profile hold and ThinkPad lid LED pulse).
+    /// Idempotent if already engaged.
+    pub fn engage_closed_lid(&mut self) -> ActiveProtection {
+        let mut summary = Vec::new();
+        let mut warnings = Vec::new();
+        if self.released || self.closed_lid_engaged {
+            return ActiveProtection { summary, warnings };
+        }
+        self.closed_lid_engaged = true;
+
+        if self.cfg.power_saver {
+            if let Some(ref conn) = self.system_conn {
+                match hold_power_saver(conn, &self.why) {
+                    Ok(hold) => {
+                        self.power_profile_hold = Some(hold);
+                        summary.push("power-saver".to_string());
+                    }
+                    Err(e) => {
+                        warnings.push(format!("Could not enable power-saver profile: {e}"));
+                    }
                 }
             }
         }
 
-        // 4. ThinkPad lid logo dot LED pulse (best-effort; silently skipped if hardware absent)
-        let mut lid_led_guard = None;
-        if cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir() {
-            match start_lid_led(cfg.lid_led) {
+        if self.cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir() {
+            match start_lid_led(self.cfg.lid_led) {
                 Ok((led_guard, label, note)) => {
-                    lid_led_guard = Some(led_guard);
+                    self.lid_led_guard = Some(led_guard);
                     summary.push(label);
                     if let Some(w) = note {
                         warnings.push(w);
@@ -144,28 +171,16 @@ impl WakeGuard {
             }
         }
 
-        let guard = Self {
-            system_conn: Some(system_conn),
-            session_conn,
-            _login_inhibit_fd: Some(login_fd),
-            gnome_inhibit_cookie: gnome_cookie,
-            power_profile_hold,
-            lid_led_guard,
-            released: false,
-        };
-
-        Ok((guard, ActiveProtection { summary, warnings }))
+        ActiveProtection { summary, warnings }
     }
 
-    pub fn release(mut self) {
-        self.release_inner();
-    }
-
-    fn release_inner(&mut self) {
-        if self.released {
+    /// Disengages closed-lid protections (restores previous power profile and lid LED).
+    /// Idempotent if not currently engaged.
+    pub fn disengage_closed_lid(&mut self) {
+        if !self.closed_lid_engaged {
             return;
         }
-        self.released = true;
+        self.closed_lid_engaged = false;
 
         if let Some(mut led) = self.lid_led_guard.take() {
             led.stop();
@@ -182,6 +197,18 @@ impl WakeGuard {
                 &(hold.cookie,),
             );
         }
+    }
+
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.disengage_closed_lid();
+        self.released = true;
 
         if let (Some(sconn), Some(cookie)) =
             (self.session_conn.as_ref(), self.gnome_inhibit_cookie.take())

@@ -41,6 +41,15 @@ impl WakeGuard {
         ))
     }
 
+    pub fn engage_closed_lid(&mut self) -> ActiveProtection {
+        ActiveProtection {
+            summary: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn disengage_closed_lid(&mut self) {}
+
     pub fn release(mut self) {
         self.release_inner();
     }

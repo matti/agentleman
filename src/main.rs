@@ -167,7 +167,7 @@ fn main() -> ExitCode {
         lid_led: cli.lid_led.into(),
     };
 
-    let (guard, protection) = match WakeGuard::acquire(wake_cfg, &why) {
+    let (mut guard, mut protection) = match WakeGuard::acquire(wake_cfg, &why) {
         Ok(res) => res,
         Err(e) => {
             eprintln!("agentleman: failed to acquire wake guard: {e}");
@@ -175,12 +175,25 @@ fn main() -> ExitCode {
         }
     };
 
+    let initial_lid = platform::read_lid_closed();
+    let mut state = GuardState::new(cli.guard_config(max_duration), initial_lid);
+    if state.is_closed_lid_engaged() {
+        let closed_prot = guard.engage_closed_lid();
+        protection.summary.extend(closed_prot.summary);
+        protection.warnings.extend(closed_prot.warnings);
+    }
+
     let show_live = !cli.quiet && !has_child;
 
     if has_child {
         if !cli.quiet {
             eprintln!(
-                "[agentleman] active ({}) | guards: max {}°C, min battery {}% | lock on lid: {}",
+                "[agentleman] {} ({}) | on lid close: max {}°C, min battery {}%, power-saver: {}, lock: {}",
+                if state.is_closed_lid_engaged() {
+                    "active"
+                } else {
+                    "armed"
+                },
                 protection,
                 if cli.max_temp > 0.0 {
                     format!("{:.0}", cli.max_temp)
@@ -192,6 +205,7 @@ fn main() -> ExitCode {
                 } else {
                     "off".to_string()
                 },
+                if cli.no_power_saver { "no" } else { "yes" },
                 if cli.no_lock_on_lid { "no" } else { "yes" }
             );
             for w in &protection.warnings {
@@ -199,10 +213,19 @@ fn main() -> ExitCode {
             }
         }
     } else if !cli.quiet {
-        println!("agentleman active: keeping laptop awake with lid closed.");
-        println!("  Guards   : {protection}");
+        if state.is_closed_lid_engaged() {
+            println!("agentleman active (lid closed): keeping laptop awake.");
+        } else {
+            println!(
+                "agentleman armed: close the lid to engage power-saver, lid LED, and safety guards."
+            );
+        }
+        println!("  Inhibits : {protection}");
         println!(
-            "  Safety   : temp {} | battery {} | lock on lid: {}",
+            "  On close : power-saver {} | lid-led {} | lock {} | temp {} | battery {}",
+            if cli.no_power_saver { "off" } else { "on" },
+            LidLedMode::from(cli.lid_led).as_str(),
+            if cli.no_lock_on_lid { "no" } else { "yes" },
             if cli.max_temp > 0.0 {
                 format!("<= {:.0} °C ({}s grace)", cli.max_temp, cli.temp_grace)
             } else {
@@ -213,7 +236,6 @@ fn main() -> ExitCode {
             } else {
                 "off".to_string()
             },
-            if cli.no_lock_on_lid { "no" } else { "yes" }
         );
         if let Some(d) = max_duration {
             println!("  Duration : {}", format_duration(d));
@@ -240,7 +262,6 @@ fn main() -> ExitCode {
     };
 
     let started = Instant::now();
-    let mut state = GuardState::new(cli.guard_config(max_duration), platform::read_lid_closed());
     let mut last_sensor_check = Instant::now() - Duration::from_secs(10);
     let mut printed_status_line = false;
 
@@ -273,32 +294,64 @@ fn main() -> ExitCode {
         }
 
         // 4. Fast lid check (~250ms cadence):
-        //    open -> closed: lock screen immediately
-        //    closed -> open: wake lock-screen password/fingerprint prompt
+        //    open -> closed: engage power-saver + lid LED + thermal/battery guards, lock screen
+        //    closed -> open: restore power profile + lid LED, wake lock-screen unlock prompt
         match state.on_lid_reading(platform::read_lid_closed()) {
-            LidAction::LockScreen => {
-                let lock_res = platform::lock_screen();
+            LidAction::EnteredClosed { lock_screen } => {
+                let closed_prot = guard.engage_closed_lid();
+                let lock_res = if lock_screen {
+                    Some(platform::lock_screen())
+                } else {
+                    None
+                };
                 if show_live {
                     if printed_status_line {
                         print!("\r\x1b[2K");
                     }
+                    let mut notes = Vec::new();
                     match lock_res {
-                        Ok(()) => println!(
-                            "[{}] Lid closed -> screen locked (staying awake)",
+                        Some(Ok(())) => notes.push("screen locked".to_string()),
+                        Some(Err(e)) => notes.push(format!("screen lock failed ({e})")),
+                        None => {}
+                    }
+                    if !closed_prot.summary.is_empty() {
+                        notes.push(format!("engaged {}", closed_prot));
+                    }
+                    if notes.is_empty() {
+                        println!(
+                            "[{}] Lid closed (staying awake)",
                             format_duration(elapsed)
-                        ),
-                        Err(e) => eprintln!(
-                            "[{}] Lid closed, but screen lock failed: {e}",
-                            format_duration(elapsed)
-                        ),
+                        );
+                    } else {
+                        println!(
+                            "[{}] Lid closed -> {} (staying awake)",
+                            format_duration(elapsed),
+                            notes.join("; ")
+                        );
+                    }
+                    for w in &closed_prot.warnings {
+                        eprintln!("[{}] Warning: {w}", format_duration(elapsed));
                     }
                     printed_status_line = false;
                 }
             }
-            LidAction::WakeUnlockPrompt => {
-                thread::spawn(|| {
-                    let _ = platform::wake_unlock_prompt();
-                });
+            LidAction::EnteredOpen { wake_prompt } => {
+                guard.disengage_closed_lid();
+                if wake_prompt {
+                    thread::spawn(|| {
+                        let _ = platform::wake_unlock_prompt();
+                    });
+                }
+                if show_live {
+                    if printed_status_line {
+                        print!("\r\x1b[2K");
+                    }
+                    println!(
+                        "[{}] Lid opened -> restored power profile and lid LED (armed)",
+                        format_duration(elapsed)
+                    );
+                    printed_status_line = false;
+                }
             }
             LidAction::None => {}
         }
@@ -485,24 +538,22 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         lid_led: cli.lid_led.into(),
     };
 
-    let (guard, protection) = match WakeGuard::acquire(wake_cfg, "agentleman --test: lid-close test")
-    {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("agentleman --test: failed to acquire wake guard: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (mut guard, protection) =
+        match WakeGuard::acquire(wake_cfg, "agentleman --test: lid-close test") {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("agentleman --test: failed to acquire wake guard: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
-    println!("agentleman --test active");
-    println!("  Guards  : {protection}");
+    println!("agentleman --test armed");
+    println!("  Inhibits: {protection}");
     println!(
-        "  Lock    : {}",
-        if cli.no_lock_on_lid {
-            "disabled"
-        } else {
-            "automatic on lid close"
-        }
+        "  On close: power-saver {}, lid-led {}, lock {}",
+        if cli.no_power_saver { "off" } else { "on" },
+        LidLedMode::from(cli.lid_led).as_str(),
+        if cli.no_lock_on_lid { "no" } else { "yes" }
     );
     for w in &protection.warnings {
         println!("  Warning : {w}");
@@ -523,7 +574,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         println!("(Press Ctrl+C to cancel the test)");
     }
 
-    // Phase 1: wait for lid to close (unless already closed)
+    // Phase 1: wait for lid to close (unless already closed), measuring open baseline power
     let open_baseline = platform::read_sensors();
     let mut open_watts = open_baseline.power_watts;
     let mut locked_ok: Option<Result<(), String>> = None;
@@ -537,6 +588,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if platform::read_lid_closed() == Some(true) {
+                let _ = guard.engage_closed_lid();
                 if !cli.no_lock_on_lid {
                     locked_ok = Some(platform::lock_screen());
                 }
@@ -550,6 +602,8 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
             }
             thread::sleep(Duration::from_millis(200));
         }
+    } else {
+        let _ = guard.engage_closed_lid();
     }
 
     // Phase 2: measure while lid is closed until it opens again
@@ -578,6 +632,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         tracker.record_heartbeat(wall_gap);
 
         if platform::read_lid_closed() == Some(false) {
+            guard.disengage_closed_lid();
             if !cli.no_wake_prompt {
                 wake_handle = Some(thread::spawn(|| {
                     let _ = platform::wake_unlock_prompt();
