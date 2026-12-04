@@ -145,7 +145,7 @@ impl NetTracker {
         }
     }
 
-    pub fn format_summary(&self, host: &str) -> Option<String> {
+    pub fn format_metrics(&self) -> Option<String> {
         if self.sent == 0 {
             return None;
         }
@@ -153,7 +153,7 @@ impl NetTracker {
         let mut parts = Vec::new();
         if self.lost > 0 {
             parts.push(format!(
-                "{}/{} ok ({loss:.1}% loss, max streak {} lost)",
+                "{}/{} ok ({loss:.1}% loss, max streak {})",
                 self.ok, self.sent, self.max_loss_streak
             ));
         } else {
@@ -163,14 +163,124 @@ impl NetTracker {
         if let (Some(lo), Some(avg), Some(hi)) =
             (self.min_rtt_ms, self.avg_rtt_ms(), self.max_rtt_ms)
         {
-            parts.push(format!("rtt min {lo:.1} / avg {avg:.1} / max {hi:.1} ms"));
+            parts.push(format!("{lo:.1} / {avg:.1} / {hi:.1} ms"));
         }
 
         if !self.ifaces.is_empty() {
             parts.push(format!("via {}", self.ifaces.join(" -> ")));
         }
 
-        Some(format!("Net ({host}): {}", parts.join(", ")))
+        Some(parts.join("  "))
+    }
+
+    pub fn format_summary(&self, host: &str) -> Option<String> {
+        let metrics = self.format_metrics()?;
+        Some(format!("Net ({host}): {metrics}"))
+    }
+}
+
+/// Pure, hardware-free accumulator for a single closed-lid interval (battery, watts, peak temp).
+#[derive(Debug, Clone)]
+pub struct ClosedSessionTracker {
+    pub index: u32,
+    pub started_at: Duration,
+    start_battery_pct: Option<u8>,
+    end_battery_pct: Option<u8>,
+    watts_sum: f64,
+    watts_count: u64,
+    peak_temp_c: Option<f32>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosedSessionSummary {
+    pub index: u32,
+    pub started_at: Duration,
+    pub ended_at: Duration,
+    pub duration: Duration,
+    pub battery_change: Option<(u8, u8)>,
+    pub avg_watts: Option<f32>,
+    pub peak_temp_c: Option<f32>,
+    pub warnings: Vec<String>,
+}
+
+impl ClosedSessionSummary {
+    pub fn format_power_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some((b0, b1)) = self.battery_change {
+            let diff = b1 as i16 - b0 as i16;
+            parts.push(format!("{b0}% -> {b1}% ({diff:+}%)"));
+        }
+        if let Some(w) = self.avg_watts {
+            parts.push(format!("avg {w:.1} W"));
+        }
+        if let Some(t) = self.peak_temp_c {
+            parts.push(format!("peak {t:.0}°C"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("  "))
+        }
+    }
+}
+
+impl ClosedSessionTracker {
+    pub fn new(index: u32, started_at: Duration, initial: &SensorReading) -> Self {
+        let mut tracker = Self {
+            index,
+            started_at,
+            start_battery_pct: initial.battery_pct,
+            end_battery_pct: initial.battery_pct,
+            watts_sum: 0.0,
+            watts_count: 0,
+            peak_temp_c: initial.temp_c,
+            warnings: Vec::new(),
+        };
+        if let Some(w) = initial.power_watts {
+            tracker.watts_sum += w as f64;
+            tracker.watts_count += 1;
+        }
+        tracker
+    }
+
+    pub fn record_sample(&mut self, reading: &SensorReading) {
+        if let Some(b) = reading.battery_pct {
+            if self.start_battery_pct.is_none() {
+                self.start_battery_pct = Some(b);
+            }
+            self.end_battery_pct = Some(b);
+        }
+        if let Some(w) = reading.power_watts {
+            self.watts_sum += w as f64;
+            self.watts_count += 1;
+        }
+        if let Some(t) = reading.temp_c {
+            self.peak_temp_c = Some(self.peak_temp_c.map_or(t, |m| m.max(t)));
+        }
+    }
+
+    pub fn finish(mut self, ended_at: Duration, end_reading: &SensorReading) -> ClosedSessionSummary {
+        self.record_sample(end_reading);
+        let battery_change = match (self.start_battery_pct, self.end_battery_pct) {
+            (Some(b0), Some(b1)) => Some((b0, b1)),
+            _ => None,
+        };
+        let avg_watts = if self.watts_count > 0 {
+            Some((self.watts_sum / self.watts_count as f64) as f32)
+        } else {
+            None
+        };
+        ClosedSessionSummary {
+            index: self.index,
+            started_at: self.started_at,
+            ended_at,
+            duration: ended_at.saturating_sub(self.started_at),
+            battery_change,
+            avg_watts,
+            peak_temp_c: self.peak_temp_c,
+            warnings: self.warnings,
+        }
     }
 }
 
@@ -907,8 +1017,41 @@ wlp0s20f3\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
         assert_eq!(tracker.ifaces, vec!["wlp0s20f3", "wwan0"]);
 
         let summary = tracker.format_summary("1.1.1.1").unwrap();
-        assert!(summary.contains("3/5 ok (40.0% loss, max streak 2 lost)"));
-        assert!(summary.contains("min 15.0 / avg 20.0 / max 25.0 ms"));
+        assert!(summary.contains("3/5 ok (40.0% loss, max streak 2)"));
+        assert!(summary.contains("15.0 / 20.0 / 25.0 ms"));
         assert!(summary.contains("via wlp0s20f3 -> wwan0"));
+    }
+
+    #[test]
+    fn closed_session_tracker_summarizes_power_and_temp() {
+        let start = SensorReading {
+            temp_c: Some(55.0),
+            battery_pct: Some(52),
+            power_watts: Some(6.0),
+            ..SensorReading::default()
+        };
+        let mut sess = ClosedSessionTracker::new(1, Duration::from_secs(10), &start);
+        sess.record_sample(&SensorReading {
+            temp_c: Some(64.0),
+            battery_pct: Some(50),
+            power_watts: Some(8.0),
+            ..SensorReading::default()
+        });
+        let end = SensorReading {
+            temp_c: Some(58.0),
+            battery_pct: Some(49),
+            power_watts: Some(4.0),
+            ..SensorReading::default()
+        };
+        let summary = sess.finish(Duration::from_secs(130), &end);
+        assert_eq!(summary.index, 1);
+        assert_eq!(summary.duration, Duration::from_secs(120));
+        assert_eq!(summary.battery_change, Some((52, 49)));
+        assert_eq!(summary.avg_watts, Some(6.0));
+        assert_eq!(summary.peak_temp_c, Some(64.0));
+        assert_eq!(
+            summary.format_power_line().as_deref(),
+            Some("52% -> 49% (-3%)  avg 6.0 W  peak 64°C")
+        );
     }
 }

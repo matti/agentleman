@@ -23,44 +23,6 @@ impl SensorReading {
             .map(|s| s.eq_ignore_ascii_case("discharging"))
             .unwrap_or(false)
     }
-
-    pub fn format_short(&self) -> String {
-        let mut parts = Vec::new();
-
-        if let Some(t) = self.temp_c {
-            parts.push(format!("CPU {t:.1}°C"));
-        } else {
-            parts.push("CPU ?".to_string());
-        }
-
-        if let Some(pct) = self.battery_pct {
-            let icon = match self.battery_status.as_deref() {
-                Some(s) if s.eq_ignore_ascii_case("charging") => "⚡",
-                Some(s) if s.eq_ignore_ascii_case("full") => "🔌",
-                Some(s) if s.eq_ignore_ascii_case("not charging") => "🔌",
-                _ => "🔋",
-            };
-            if let Some(w) = self.power_watts {
-                parts.push(format!("{icon} {pct}% ({w:.1}W)"));
-            } else {
-                parts.push(format!("{icon} {pct}%"));
-            }
-        }
-
-        if let Some(closed) = self.lid_closed {
-            parts.push(if closed {
-                "Lid: closed".to_string()
-            } else {
-                "Lid: open".to_string()
-            });
-        }
-
-        if let Some(ref prof) = self.power_profile {
-            parts.push(format!("Profile: {prof}"));
-        }
-
-        parts.join(" | ")
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

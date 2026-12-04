@@ -2,7 +2,7 @@ mod common;
 mod platform;
 mod state;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +11,175 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Parser, ValueEnum};
 
-use common::{LidLedMode, WakeConfig, format_duration, parse_duration};
+use common::{LidLedMode, SensorReading, WakeConfig, format_duration, parse_duration};
 use platform::WakeGuard;
-use state::{GuardConfig, GuardState, LidAction, LidTestTracker, NetTracker, StopReason};
+use state::{
+    ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction,
+    LidTestTracker, NetTracker, StopReason,
+};
+
+const DIVIDER: &str = "──────────────────────────────────────────────────────────────────────";
+
+#[derive(Clone, Copy)]
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn stdout() -> Self {
+        Self {
+            color: io::stdout().is_terminal(),
+        }
+    }
+
+    fn wrap(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.wrap("1", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.wrap("2", text)
+    }
+
+    fn green(&self, text: &str) -> String {
+        self.wrap("32", text)
+    }
+
+    fn cyan(&self, text: &str) -> String {
+        self.wrap("36", text)
+    }
+
+    fn yellow(&self, text: &str) -> String {
+        self.wrap("33", text)
+    }
+
+    fn red(&self, text: &str) -> String {
+        self.wrap("31", text)
+    }
+
+    fn divider(&self) -> String {
+        self.dim(DIVIDER)
+    }
+}
+
+fn format_live_status(
+    style: Style,
+    elapsed: Duration,
+    max_duration: Option<Duration>,
+    closed_since: Option<Duration>,
+    reading: &SensorReading,
+    net_short: Option<&str>,
+    overheat_warning: bool,
+) -> String {
+    let elapsed_str = format_duration(elapsed);
+    let timer = match max_duration {
+        Some(limit) => {
+            let rem = limit.saturating_sub(elapsed);
+            format!("{elapsed_str} (-{})", format_duration(rem))
+        }
+        None => elapsed_str,
+    };
+
+    let state_badge = match closed_since {
+        Some(since) => {
+            let dur = format_duration(elapsed.saturating_sub(since));
+            style.cyan(&format!("closed {dur}"))
+        }
+        None => style.green("armed"),
+    };
+
+    let mut cols = Vec::new();
+
+    if let Some(t) = reading.temp_c {
+        let s = format!("{t:.1}°C");
+        cols.push(if overheat_warning {
+            style.red(&format!("{s} HOT!"))
+        } else {
+            s
+        });
+    }
+
+    if let Some(pct) = reading.battery_pct {
+        let icon = match reading.battery_status.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("charging") => "⚡",
+            Some(s) if s.eq_ignore_ascii_case("full") => "🔌",
+            Some(s) if s.eq_ignore_ascii_case("not charging") => "🔌",
+            _ => "🔋",
+        };
+        if let Some(w) = reading.power_watts {
+            cols.push(format!("{icon} {pct}% ({w:.1}W)"));
+        } else {
+            cols.push(format!("{icon} {pct}%"));
+        }
+    }
+
+    if let Some(ref prof) = reading.power_profile {
+        cols.push(prof.clone());
+    }
+
+    if let Some(net) = net_short {
+        cols.push(net.to_string());
+    } else if let Some(ref iface) = reading.net_iface {
+        cols.push(iface.clone());
+    }
+
+    let sep = style.dim(" | ");
+    let right = cols.join(&sep);
+    format!(
+        "  {}  {}{}{}",
+        style.dim(&format!("[{timer}]")),
+        state_badge,
+        if right.is_empty() { "" } else { &sep },
+        right
+    )
+}
+
+fn print_closed_session_block(
+    style: Style,
+    session: &ClosedSessionSummary,
+    net: Option<&NetTracker>,
+) {
+    let header_idx = style.bold(&style.cyan(&format!("#{}", session.index)));
+    let span = style.dim(&format!(
+        "{} -> {}",
+        format_duration(session.started_at),
+        format_duration(session.ended_at)
+    ));
+    let dur = style.bold(&format!("({})", format_duration(session.duration)));
+    println!("  {header_idx}  closed {span}  {dur}");
+
+    if let Some(tracker) = net {
+        if let Some(metrics) = tracker.format_metrics() {
+            let styled_metrics = if tracker.lost == 0 {
+                style.green(&metrics)
+            } else if tracker.loss_pct() < 20.0 {
+                style.yellow(&metrics)
+            } else {
+                style.red(&metrics)
+            };
+            println!("      {}  {styled_metrics}", style.dim("net   "));
+        }
+    }
+
+    if let Some(power) = session.format_power_line() {
+        println!("      {}  {power}", style.dim("power "));
+    }
+
+    for w in &session.warnings {
+        println!("      {}  {}", style.yellow("warn  "), w);
+    }
+
+    println!("{}", style.divider());
+}
 
 struct NetProbeGuard {
-    host: String,
     started: Instant,
     stop: Arc<AtomicBool>,
     tracker: Arc<Mutex<NetTracker>>,
@@ -28,7 +191,6 @@ impl NetProbeGuard {
         let tracker = Arc::new(Mutex::new(NetTracker::default()));
         let stop_bg = Arc::clone(&stop);
         let tracker_bg = Arc::clone(&tracker);
-        let host_bg = host.clone();
 
         let _ = thread::Builder::new()
             .name("net-probe".to_string())
@@ -38,7 +200,7 @@ impl NetProbeGuard {
                     return;
                 }
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let sample = platform::ping_once(&host_bg);
+                    let sample = platform::ping_once(&host);
                     if let Ok(mut t) = tracker_bg.lock() {
                         t.record(sample);
                     }
@@ -49,7 +211,6 @@ impl NetProbeGuard {
             });
 
         Self {
-            host,
             started: Instant::now(),
             stop,
             tracker,
@@ -60,15 +221,15 @@ impl NetProbeGuard {
         self.tracker.lock().ok()?.format_short()
     }
 
-    fn finish(self) -> (Duration, Option<String>) {
+    fn finish(self) -> (Duration, NetTracker) {
         self.stop.store(true, Ordering::SeqCst);
         let elapsed = self.started.elapsed();
-        let summary = self
+        let snapshot = self
             .tracker
             .lock()
-            .ok()
-            .and_then(|t| t.format_summary(&self.host));
-        (elapsed, summary)
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        (elapsed, snapshot)
     }
 }
 
@@ -262,6 +423,9 @@ fn main() -> ExitCode {
     let initial_lid = platform::read_lid_closed();
     let mut state = GuardState::new(cli.guard_config(max_duration), initial_lid);
     let mut net_probe: Option<NetProbeGuard> = None;
+    let mut session_counter: u32 = 0;
+    let mut active_session: Option<ClosedSessionTracker> = None;
+
     if state.is_closed_lid_engaged() {
         let closed_prot = guard.engage_closed_lid();
         protection.summary.extend(closed_prot.summary);
@@ -272,16 +436,24 @@ fn main() -> ExitCode {
                 Duration::from_secs(cli.ping_interval),
             ));
         }
+        session_counter += 1;
+        let initial_reading = platform::read_sensors();
+        active_session = Some(ClosedSessionTracker::new(
+            session_counter,
+            Duration::ZERO,
+            &initial_reading,
+        ));
     }
 
     let show_live = !cli.quiet && !has_child;
+    let style = Style::stdout();
 
     if has_child {
         if !cli.quiet {
             eprintln!(
-                "[agentleman] {} ({}) | on lid close: max {}°C, min battery {}%, power-saver: {}, lock: {}",
+                "[agentleman] {} ({}) | on close: max {}°C, min battery {}%, power-saver {}, lock {}",
                 if state.is_closed_lid_engaged() {
-                    "active"
+                    "closed"
                 } else {
                     "armed"
                 },
@@ -296,50 +468,61 @@ fn main() -> ExitCode {
                 } else {
                     "off".to_string()
                 },
-                if cli.no_power_saver { "no" } else { "yes" },
-                if cli.no_lock_on_lid { "no" } else { "yes" }
+                if cli.no_power_saver { "off" } else { "on" },
+                if cli.no_lock_on_lid { "off" } else { "on" }
             );
             for w in &protection.warnings {
                 eprintln!("[agentleman] warning: {w}");
             }
         }
     } else if !cli.quiet {
-        if state.is_closed_lid_engaged() {
-            println!("agentleman active (lid closed): keeping laptop awake.");
+        let mode_badge = if state.is_closed_lid_engaged() {
+            style.cyan("closed")
         } else {
-            println!(
-                "agentleman armed: close the lid to engage power-saver, lid LED, and safety guards."
-            );
-        }
-        println!("  Inhibits : {protection}");
+            style.green("armed")
+        };
+        let duration_hint = max_duration
+            .map(|d| format!(", limit {}", format_duration(d)))
+            .unwrap_or_default();
         println!(
-            "  On close : power-saver {} | lid-led {} | lock {} | ping {} | temp {} | battery {}",
-            if cli.no_power_saver { "off" } else { "on" },
-            LidLedMode::from(cli.lid_led).as_str(),
-            if cli.no_lock_on_lid { "no" } else { "yes" },
-            if cli.ping_interval > 0 {
-                format!("{} every {}s", cli.ping_host, cli.ping_interval)
-            } else {
-                "off".to_string()
-            },
-            if cli.max_temp > 0.0 {
-                format!("<= {:.0} °C ({}s grace)", cli.max_temp, cli.temp_grace)
-            } else {
-                "off".to_string()
-            },
-            if cli.min_battery > 0 {
-                format!(">= {}% (discharging)", cli.min_battery)
-            } else {
-                "off".to_string()
-            },
+            "{}  {mode_badge}  {}",
+            style.bold("agentleman"),
+            style.dim(&format!("(Ctrl+C to stop{duration_hint})"))
         );
-        if let Some(d) = max_duration {
-            println!("  Duration : {}", format_duration(d));
+        println!("  {}  {protection}", style.dim("inhibits"));
+
+        let mut on_close = Vec::new();
+        if !cli.no_lock_on_lid {
+            on_close.push("lock".to_string());
+        }
+        if !cli.no_power_saver {
+            on_close.push("power-saver".to_string());
+        }
+        let led_mode = LidLedMode::from(cli.lid_led);
+        if led_mode != LidLedMode::Off {
+            on_close.push(format!("lid-led {}", led_mode.as_str()));
+        }
+        if cli.ping_interval > 0 {
+            on_close.push(format!("ping {}/{}s", cli.ping_host, cli.ping_interval));
+        }
+        if !on_close.is_empty() {
+            println!("  {}  {}", style.dim("on close"), on_close.join(", "));
+        }
+
+        let mut safety = Vec::new();
+        if cli.max_temp > 0.0 {
+            safety.push(format!("<= {:.0}°C ({}s)", cli.max_temp, cli.temp_grace));
+        }
+        if cli.min_battery > 0 {
+            safety.push(format!(">= {}% battery", cli.min_battery));
+        }
+        if !safety.is_empty() {
+            println!("  {}  {}", style.dim("safety  "), safety.join(" | "));
         }
         for w in &protection.warnings {
-            println!("  Warning  : {w}");
+            println!("  {}  {w}", style.yellow("warning "));
         }
-        println!("  Stop     : Ctrl+C\n");
+        println!("{}", style.divider());
     }
 
     let mut child = if has_child {
@@ -406,66 +589,58 @@ fn main() -> ExitCode {
                 } else {
                     None
                 };
-                if show_live {
-                    if printed_status_line {
-                        print!("\r\x1b[2K");
-                    }
-                    let mut notes = Vec::new();
-                    match lock_res {
-                        Some(Ok(())) => notes.push("screen locked".to_string()),
-                        Some(Err(e)) => notes.push(format!("screen lock failed ({e})")),
-                        None => {}
-                    }
-                    if !closed_prot.summary.is_empty() {
-                        notes.push(format!("engaged {}", closed_prot));
-                    }
-                    if notes.is_empty() {
-                        println!(
-                            "[{}] Lid closed (staying awake)",
-                            format_duration(elapsed)
-                        );
-                    } else {
-                        println!(
-                            "[{}] Lid closed -> {} (staying awake)",
-                            format_duration(elapsed),
-                            notes.join("; ")
-                        );
-                    }
-                    for w in &closed_prot.warnings {
-                        eprintln!("[{}] Warning: {w}", format_duration(elapsed));
-                    }
-                    printed_status_line = false;
+
+                session_counter += 1;
+                let snap = platform::read_sensors();
+                let mut sess = ClosedSessionTracker::new(session_counter, elapsed, &snap);
+                if let Some(Err(e)) = lock_res {
+                    sess.warnings.push(format!("screen lock failed: {e}"));
                 }
+                sess.warnings.extend(closed_prot.warnings);
+                active_session = Some(sess);
             }
             LidAction::EnteredOpen { wake_prompt } => {
                 guard.disengage_closed_lid();
-                let net_report = net_probe.take().map(NetProbeGuard::finish);
+                let net_snap = net_probe.take().map(NetProbeGuard::finish);
                 if wake_prompt {
                     thread::spawn(|| {
                         let _ = platform::wake_unlock_prompt();
                     });
                 }
+
+                let end_reading = platform::read_sensors();
+                let session_summary = active_session
+                    .take()
+                    .map(|s| s.finish(elapsed, &end_reading));
+
                 if show_live {
                     if printed_status_line {
                         print!("\r\x1b[2K");
+                        printed_status_line = false;
                     }
-                    println!(
-                        "[{}] Lid opened -> restored power profile and lid LED (armed)",
-                        format_duration(elapsed)
-                    );
-                    if let Some((closed_dur, Some(summary))) = net_report {
-                        println!(
-                            "        Closed {} | {summary}",
-                            format_duration(closed_dur)
+                    if let Some(ref summary) = session_summary {
+                        print_closed_session_block(
+                            style,
+                            summary,
+                            net_snap.as_ref().map(|(_, t)| t),
                         );
                     }
-                    printed_status_line = false;
                 } else if has_child && !cli.quiet {
-                    if let Some((closed_dur, Some(summary))) = net_report {
-                        eprintln!(
-                            "[agentleman] lid opened (closed {}) | {summary}",
-                            format_duration(closed_dur)
-                        );
+                    if let Some(ref summary) = session_summary {
+                        let mut parts = vec![format!(
+                            "closed #{} ({})",
+                            summary.index,
+                            format_duration(summary.duration)
+                        )];
+                        if let Some((_, ref tracker)) = net_snap {
+                            if let Some(net_s) = tracker.format_summary(&cli.ping_host) {
+                                parts.push(net_s);
+                            }
+                        }
+                        if let Some(pow) = summary.format_power_line() {
+                            parts.push(pow);
+                        }
+                        eprintln!("[agentleman] {}", parts.join(" | "));
                     }
                 }
             }
@@ -477,34 +652,27 @@ fn main() -> ExitCode {
             let reading = platform::read_sensors();
             last_sensor_check = Instant::now();
 
+            if let Some(ref mut sess) = active_session {
+                sess.record_sample(&reading);
+            }
+
             let eval = state.on_sensor_sample(elapsed, &reading);
             if let Some(reason) = eval.stop {
                 break reason;
             }
 
             if show_live {
-                let elapsed_str = format_duration(elapsed);
-                let timer_part = match max_duration {
-                    Some(limit) => {
-                        let rem = limit.saturating_sub(elapsed);
-                        format!(" ({} left)", format_duration(rem))
-                    }
-                    None => String::new(),
-                };
-                let heat_warn = if eval.overheat_warning {
-                    " ⚠ HOT!"
-                } else {
-                    ""
-                };
-                let net_part = net_probe
-                    .as_ref()
-                    .and_then(NetProbeGuard::latest_short)
-                    .map(|s| format!(" | {s}"))
-                    .unwrap_or_default();
-                print!(
-                    "\r\x1b[2K[{elapsed_str}{timer_part}] {}{net_part}{heat_warn}",
-                    reading.format_short()
+                let net_short = net_probe.as_ref().and_then(NetProbeGuard::latest_short);
+                let line = format_live_status(
+                    style,
+                    elapsed,
+                    max_duration,
+                    active_session.as_ref().map(|s| s.started_at),
+                    &reading,
+                    net_short.as_deref(),
+                    eval.overheat_warning,
                 );
+                print!("\r\x1b[2K{line}");
                 let _ = io::stdout().flush();
                 printed_status_line = true;
             }
@@ -514,23 +682,36 @@ fn main() -> ExitCode {
     };
 
     if show_live && printed_status_line {
-        println!();
+        print!("\r\x1b[2K");
+        let _ = io::stdout().flush();
     }
 
-    if let Some(probe) = net_probe.take() {
-        let (closed_dur, summary) = probe.finish();
+    if let Some(sess) = active_session.take() {
+        let net_snap = net_probe.take().map(NetProbeGuard::finish);
+        let end_reading = platform::read_sensors();
+        let summary = sess.finish(started.elapsed(), &end_reading);
         if !cli.quiet {
-            if let Some(s) = summary {
-                if has_child {
-                    eprintln!(
-                        "[agentleman] closed {} | {s}",
-                        format_duration(closed_dur)
-                    );
-                } else {
-                    println!("  Closed {} | {s}", format_duration(closed_dur));
+            if has_child {
+                let mut parts = vec![format!(
+                    "closed #{} ({})",
+                    summary.index,
+                    format_duration(summary.duration)
+                )];
+                if let Some((_, ref tracker)) = net_snap {
+                    if let Some(net_s) = tracker.format_summary(&cli.ping_host) {
+                        parts.push(net_s);
+                    }
                 }
+                if let Some(pow) = summary.format_power_line() {
+                    parts.push(pow);
+                }
+                eprintln!("[agentleman] {}", parts.join(" | "));
+            } else {
+                print_closed_session_block(style, &summary, net_snap.as_ref().map(|(_, t)| t));
             }
         }
+    } else {
+        drop(net_probe.take());
     }
 
     // Always release inhibitors and restore power profile BEFORE suspending
@@ -616,51 +797,55 @@ fn main() -> ExitCode {
 }
 
 fn print_status() {
+    let style = Style::stdout();
     let reading = platform::read_sensors();
-    println!("agentleman sensors:");
+    println!("{}", style.bold("agentleman status"));
+    println!("{}", style.divider());
     if let Some(t) = reading.temp_c {
         let src = reading.temp_source.as_deref().unwrap_or("?");
-        println!("  Temp    : {t:.1} °C ({src})");
+        println!("  {}  {t:.1} °C {}", style.dim("temp   "), style.dim(&format!("({src})")));
     } else {
-        println!("  Temp    : unavailable");
+        println!("  {}  unavailable", style.dim("temp   "));
     }
     if let Some(pct) = reading.battery_pct {
         let st = reading.battery_status.as_deref().unwrap_or("?");
         if let Some(w) = reading.power_watts {
-            println!("  Battery : {pct}% ({st}, {w:.1} W)");
+            println!("  {}  {pct}% {}", style.dim("battery"), style.dim(&format!("({st}, {w:.1} W)")));
         } else {
-            println!("  Battery : {pct}% ({st})");
+            println!("  {}  {pct}% {}", style.dim("battery"), style.dim(&format!("({st})")));
         }
     } else {
-        println!("  Battery : unavailable");
+        println!("  {}  unavailable", style.dim("battery"));
     }
     match reading.lid_closed {
-        Some(true) => println!("  Lid     : closed"),
-        Some(false) => println!("  Lid     : open"),
-        None => println!("  Lid     : unavailable"),
+        Some(true) => println!("  {}  {}", style.dim("lid    "), style.cyan("closed")),
+        Some(false) => println!("  {}  {}", style.dim("lid    "), style.green("open")),
+        None => println!("  {}  unavailable", style.dim("lid    ")),
     }
     match reading.display_on {
         Some(true) => {
             let det = reading.display_detail.as_deref().unwrap_or("");
-            println!("  Display : on ({det})");
+            println!("  {}  on {}", style.dim("display"), style.dim(&format!("({det})")));
         }
         Some(false) => {
             let det = reading.display_detail.as_deref().unwrap_or("");
-            println!("  Display : off ({det})");
+            println!("  {}  off {}", style.dim("display"), style.dim(&format!("({det})")));
         }
-        None => println!("  Display : unavailable"),
+        None => println!("  {}  unavailable", style.dim("display")),
     }
     if let Some(ref prof) = reading.power_profile {
-        println!("  Profile : {prof}");
+        println!("  {}  {prof}", style.dim("profile"));
     }
     if let Some(on) = reading.lid_led_on {
         println!(
-            "  Lid LED : {} (tpacpi::lid_logo_dot)",
-            if on { "on" } else { "off" }
+            "  {}  {} {}",
+            style.dim("lid led"),
+            if on { "on" } else { "off" },
+            style.dim("(tpacpi::lid_logo_dot)")
         );
     }
     if let Some(ref iface) = reading.net_iface {
-        println!("  Network : {iface}");
+        println!("  {}  {iface}", style.dim("network"));
     }
 }
 
@@ -810,7 +995,9 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
     let wall_elapsed = SystemTime::now()
         .duration_since(closed_wall)
         .unwrap_or(awake_elapsed);
-    let net_summary = net_probe.take().and_then(|p| p.finish().1);
+    let net_summary = net_probe
+        .take()
+        .and_then(|p| p.finish().1.format_summary(&cli.ping_host));
     let end_reading = platform::read_sensors();
 
     guard.release();
