@@ -1526,7 +1526,7 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
     }
 
     if play_chime {
-        let target_vol = 0.30_f32;
+        let target_vol = 0.22_f32;
         if let Some(ref mut g) = guard {
             // Always isolate other streams before adjusting sink volume/mute so nothing spikes
             g.mute_other_inputs();
@@ -1536,7 +1536,7 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
         }
 
         let pcm = generate_sound_pcm(44_100, SoundKind::LidClose);
-        play_pcm_raw(&pcm, "0.90");
+        play_pcm_raw(&pcm, "0.75");
 
         if guard.is_some() {
             // Let PipeWire drain the chime tail before restoring mute/volume
@@ -1549,9 +1549,9 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
 
 pub fn play_sound(kind: SoundKind) {
     let target_vol = match kind {
-        SoundKind::LidClose => 0.30,
-        SoundKind::Sleep => 0.36,
-        SoundKind::UrgentSleep => 0.44,
+        SoundKind::LidClose => 0.22,
+        SoundKind::Sleep => 0.28,
+        SoundKind::UrgentSleep => 0.36,
     };
 
     let mut guard = get_default_sink_volume().map(|(orig_vol, orig_muted)| SinkRestoreGuard {
@@ -1569,7 +1569,7 @@ pub fn play_sound(kind: SoundKind) {
     }
 
     let pcm = generate_sound_pcm(44_100, kind);
-    play_pcm_raw(&pcm, "0.90");
+    play_pcm_raw(&pcm, "0.75");
 
     if guard.is_some() {
         thread::sleep(Duration::from_millis(60));
