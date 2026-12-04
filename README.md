@@ -17,9 +17,9 @@ While the lid is **open**, `agentleman` stays quietly armed (only holding sleep/
   - **Closed-lid radio & peripheral power saving:** automatically powers off Bluetooth (only when no device is connected, so headphones stay connected), turns off the keyboard backlight (`UPower.KbdBacklight`), and disables idle Wi-Fi scanning when traffic is already routed over WWAN or Ethernet (`NetworkManager`), restoring every setting when the lid reopens.
   - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while the lid is closed without root (via `systemd-logind` `SetBrightness`) and restores it when the lid opens or on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
   - **Closed-lid network instrumentation:** pings a target host (default `1.1.1.1` every `30s`) while the lid is closed, tracks RTT (min/avg/max), packet loss, longest outage streak, and outgoing interface handoffs (e.g. `wlp0s20f3 -> wwan0`), and prints a clean divider-separated summary with battery/watts/peak-temp stats when the lid reopens.
-  - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold while the lid is closed (default `85 °C` for `15s`).
-  - **Battery guard:** releases inhibitors and suspends if the battery discharges to or below the threshold while the lid is closed (default `15%`).
-  - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, the laptop suspends automatically.
+  - **Thermal guard:** releases inhibitors, plays audible warning beeps, and suspends the laptop if CPU temperature stays at or above the threshold while the lid is closed (default `85 °C` for `15s`).
+  - **Battery guard:** releases inhibitors, plays audible warning beeps, and suspends if the battery discharges to or below the threshold while the lid is closed (default `5%`).
+  - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, it plays two gentle beeps and suspends automatically.
   - **Interactive verification:** `agentleman --test` lets you close and reopen your lid and prints a full report (awake time, clock drift, screen lock, internal display panel off state, wattage delta, CPU temperature, and battery delta).
 - **macOS:** compiles from the same codebase using `caffeinate`, `pmset`, and `ioreg`.
 
@@ -40,7 +40,7 @@ agentleman --help              # show all flags
 | --- | --- | --- |
 | `--max-temp <C>` | `85.0` | Maximum CPU temperature in Celsius before suspending (`0` disables) |
 | `--temp-grace <SEC>` | `15` | Seconds CPU must remain at/above `--max-temp` before suspending |
-| `--min-battery <PCT>` | `15` | Minimum battery percentage while discharging before suspending (`0` disables) |
+| `--min-battery <PCT>` | `5` | Minimum battery percentage while discharging before suspending (`0` disables) |
 | `--for <DURATION>` | none | Automatic time limit (examples: `30m`, `2h`, `1h30m`) |
 | `--no-power-saver` | off | Do not hold the `power-saver` profile |
 | `--no-bluetooth-off` | off | Do not turn off idle Bluetooth adapters when the lid closes |
@@ -49,6 +49,7 @@ agentleman --help              # show all flags
 | `--no-lock-on-lid` | off | Do not lock the screen automatically when the lid closes |
 | `--no-wake-prompt` | off | Do not wake the lock-screen password/fingerprint prompt when the lid opens |
 | `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
+| `--no-beep` | off | Do not play audible warning beeps before suspending |
 | `--lid-led <MODE>` | `heartbeat` | ThinkPad lid logo dot LED mode: `heartbeat`, `blink`, `breathe`, or `off` |
 | `--ping-host <HOST>` | `1.1.1.1` | Host to ping while the lid is closed to measure network connectivity |
 | `--ping-interval <SEC>` | `30` | Seconds between closed-lid pings (`0` disables) |

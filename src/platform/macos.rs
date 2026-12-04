@@ -210,6 +210,18 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
 }
 
+pub fn play_sleep_beep(urgent: bool) {
+    let count = if urgent { 3 } else { 2 };
+    for _ in 0..count {
+        let _ = Command::new("afplay")
+            .arg("/System/Library/Sounds/Ping.aiff")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 pub fn suspend_system() -> Result<(), String> {
     let status = Command::new("pmset")
         .arg("sleepnow")

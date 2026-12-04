@@ -94,6 +94,67 @@ pub fn should_disable_idle_wifi(
     }
 }
 
+/// Generates a clean mono 16-bit signed little-endian PCM buffer with smooth
+/// fade-in/fade-out envelopes for audible sleep notification beeps.
+/// - `urgent = false`: 2 calm descending beeps (timeout / command finished)
+/// - `urgent = true`:  3 sharper beeps (low battery / thermal guard)
+pub fn generate_sleep_beep_pcm(sample_rate: u32, urgent: bool) -> Vec<u8> {
+    let pattern: &[(f64, u32)] = if urgent {
+        &[
+            (0.0, 40),
+            (980.0, 120),
+            (0.0, 80),
+            (980.0, 120),
+            (0.0, 80),
+            (660.0, 200),
+            (0.0, 40),
+        ]
+    } else {
+        &[
+            (0.0, 40),
+            (880.0, 130),
+            (0.0, 90),
+            (660.0, 180),
+            (0.0, 40),
+        ]
+    };
+
+    let total_ms: u32 = pattern.iter().map(|(_, ms)| *ms).sum();
+    let total_samples = ((sample_rate as u64 * total_ms as u64) / 1000) as usize;
+    let mut out = Vec::with_capacity(total_samples * 2);
+
+    let amplitude = 0.45 * (i16::MAX as f64);
+    let fade_samples = ((sample_rate as u64 * 10) / 1000).max(1) as usize;
+
+    for &(freq, ms) in pattern {
+        let count = ((sample_rate as u64 * ms as u64) / 1000) as usize;
+        for i in 0..count {
+            let sample = if freq <= 0.0 {
+                0i16
+            } else {
+                let env_in = if i < fade_samples {
+                    i as f64 / fade_samples as f64
+                } else {
+                    1.0
+                };
+                let rem = count.saturating_sub(1 + i);
+                let env_out = if rem < fade_samples {
+                    rem as f64 / fade_samples as f64
+                } else {
+                    1.0
+                };
+                let env = env_in.min(env_out);
+                let t = i as f64 / sample_rate as f64;
+                let s = (2.0 * PI * freq * t).sin() * amplitude * env;
+                s.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
+            };
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetSample {
     pub ok: bool,
@@ -1025,6 +1086,19 @@ mod tests {
         assert!(!should_disable_idle_wifi(true, false, Some("wlp0s20f3")));
         assert!(!should_disable_idle_wifi(true, false, None));
         assert!(!should_disable_idle_wifi(false, false, Some("wwan0")));
+    }
+
+    #[test]
+    fn sleep_beep_pcm_has_expected_length_and_signal() {
+        let normal = generate_sleep_beep_pcm(44_100, false);
+        let urgent = generate_sleep_beep_pcm(44_100, true);
+        // Even byte count (16-bit samples) and urgent pattern is longer than normal
+        assert_eq!(normal.len() % 2, 0);
+        assert_eq!(urgent.len() % 2, 0);
+        assert!(urgent.len() > normal.len());
+        // Contains actual non-zero audio samples
+        assert!(normal.iter().any(|&b| b != 0));
+        assert!(urgent.iter().any(|&b| b != 0));
     }
 
     #[test]

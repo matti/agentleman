@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,8 +14,8 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
 use crate::state::{
-    NetSample, PwmStep, compute_breathe_step, next_blink_state, next_heartbeat_state,
-    parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
+    NetSample, PwmStep, compute_breathe_step, generate_sleep_beep_pcm, next_blink_state,
+    next_heartbeat_state, parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
     should_disable_bluetooth, should_disable_idle_wifi,
 };
 
@@ -1308,6 +1308,59 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub fn play_sleep_beep(urgent: bool) {
+    let pcm = generate_sleep_beep_pcm(44_100, urgent);
+    let players: &[(&str, &[&str])] = &[
+        (
+            "pw-play",
+            &[
+                "--rate",
+                "44100",
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                "--volume",
+                "0.75",
+                "-",
+            ],
+        ),
+        (
+            "paplay",
+            &[
+                "--raw",
+                "--rate=44100",
+                "--format=s16le",
+                "--channels=1",
+            ],
+        ),
+        (
+            "aplay",
+            &["-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "1", "-"],
+        ),
+    ];
+
+    for &(bin, args) in players {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&pcm);
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
+                return;
+            }
+        }
+    }
 }
 
 pub fn suspend_system() -> Result<(), String> {

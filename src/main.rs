@@ -299,7 +299,7 @@ struct Cli {
     temp_grace: u64,
 
     /// Minimum battery percentage while discharging before suspending (0 = disabled)
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 5)]
     min_battery: u8,
 
     /// Automatic time limit (examples: 30m, 2h, 1h30m)
@@ -333,6 +333,10 @@ struct Cli {
     /// Do not suspend after a safety trip, timeout, or finished command (only release inhibitors)
     #[arg(long)]
     no_suspend: bool,
+
+    /// Do not play audible warning beeps before suspending
+    #[arg(long)]
+    no_beep: bool,
 
     /// ThinkPad lid logo dot LED mode while closed (ignored if hardware is absent)
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
@@ -792,6 +796,9 @@ fn main() -> ExitCode {
                     "Lid is closed, suspending system.",
                     false,
                 );
+                if !cli.no_beep {
+                    platform::play_sleep_beep(false);
+                }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -810,6 +817,9 @@ fn main() -> ExitCode {
                     &format!("Command exited with {code}. Lid is closed, suspending system."),
                     false,
                 );
+                if !cli.no_beep {
+                    platform::play_sleep_beep(false);
+                }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("[agentleman] suspend failed: {e}");
                 }
@@ -823,6 +833,9 @@ fn main() -> ExitCode {
             eprintln!("agentleman: THERMAL GUARD TRIPPED! {body}");
             platform::notify("agentleman: thermal guard!", &body, true);
             if should_suspend {
+                if !cli.no_beep {
+                    platform::play_sleep_beep(true);
+                }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -836,6 +849,9 @@ fn main() -> ExitCode {
             eprintln!("agentleman: BATTERY GUARD TRIPPED! {body}");
             platform::notify("agentleman: battery guard!", &body, true);
             if should_suspend {
+                if !cli.no_beep {
+                    platform::play_sleep_beep(true);
+                }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
                 }
@@ -1062,6 +1078,9 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         eprintln!("\n⚠ agentleman --test aborted by safety guard: {msg}");
         platform::notify("agentleman --test: safety guard!", &msg, true);
         if !cli.no_suspend {
+            if !cli.no_beep {
+                platform::play_sleep_beep(true);
+            }
             let _ = platform::suspend_system();
         }
         return ExitCode::from(reason.exit_code());
