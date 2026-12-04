@@ -1491,8 +1491,8 @@ fn play_pcm_raw(pcm: &[u8], stream_volume: &str) {
 
 /// Handles audio cleanly on lid close:
 /// 1. If any MPRIS player (Spotify, browser, etc.) is playing and `pause_media` is true:
-///    smoothly fades out (~450ms), pauses all playing players permanently (so playback
-///    does NOT auto-resume when the lid reopens), and waits 500ms in silence.
+///    smoothly fades out (~450ms) and pauses all playing players permanently (so playback
+///    does NOT auto-resume when the lid reopens).
 /// 2. If `play_chime` is true: plays a quiet `LidClose` chime even if the sink was muted
 ///    or at 0%, while keeping all other audio streams muted so nothing leaks or spikes.
 /// 3. Restores the exact original sink volume/mute state (with media left paused).
@@ -1521,8 +1521,6 @@ pub fn on_lid_close_audio(pause_media: bool, play_chime: bool) {
             }
         }
         pause_mpris_players(&playing);
-        // Keep silent for 0.5s after fade-out/pause before chime
-        thread::sleep(Duration::from_millis(500));
     }
 
     if play_chime {
