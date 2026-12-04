@@ -210,6 +210,12 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
 }
 
+pub fn on_lid_close_audio(_pause_media: bool, play_chime: bool) {
+    if play_chime {
+        play_sound(SoundKind::LidClose);
+    }
+}
+
 pub fn play_sound(kind: SoundKind) {
     let (sound, count) = match kind {
         SoundKind::LidClose => ("/System/Library/Sounds/Glass.aiff", 1),

@@ -338,6 +338,10 @@ struct Cli {
     #[arg(long)]
     no_beep: bool,
 
+    /// Do not fade out and pause playing media (Spotify, browsers, etc.) on lid close
+    #[arg(long)]
+    no_pause_media: bool,
+
     /// ThinkPad lid logo dot LED mode while closed (ignored if hardware is absent)
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
@@ -617,9 +621,11 @@ fn main() -> ExitCode {
         //    closed -> open: restore power profile + lid LED, wake lock-screen unlock prompt
         match state.on_lid_reading(platform::read_lid_closed()) {
             LidAction::EnteredClosed { lock_screen } => {
-                if !cli.no_beep {
-                    thread::spawn(|| {
-                        platform::play_sound(SoundKind::LidClose);
+                let pause_media = !cli.no_pause_media;
+                let play_chime = !cli.no_beep;
+                if pause_media || play_chime {
+                    thread::spawn(move || {
+                        platform::on_lid_close_audio(pause_media, play_chime);
                     });
                 }
                 let closed_prot = guard.engage_closed_lid();
@@ -981,9 +987,11 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if platform::read_lid_closed() == Some(true) {
-                if !cli.no_beep {
-                    thread::spawn(|| {
-                        platform::play_sound(SoundKind::LidClose);
+                let pause_media = !cli.no_pause_media;
+                let play_chime = !cli.no_beep;
+                if pause_media || play_chime {
+                    thread::spawn(move || {
+                        platform::on_lid_close_audio(pause_media, play_chime);
                     });
                 }
                 let _ = guard.engage_closed_lid();

@@ -94,6 +94,21 @@ pub fn should_disable_idle_wifi(
     }
 }
 
+/// Generates a smooth ease-out volume ramp from `start_vol` down to `0.0` over `steps` ticks
+/// for fading out playing media before pausing.
+pub fn compute_fade_volumes(start_vol: f32, steps: usize) -> Vec<f32> {
+    if steps == 0 || start_vol <= 0.0 {
+        return Vec::new();
+    }
+    (1..=steps)
+        .map(|i| {
+            let frac = 1.0 - (i as f32 / steps as f32);
+            // Quadratic curve matches human loudness perception better than linear
+            (start_vol * frac * frac).max(0.0)
+        })
+        .collect()
+}
+
 /// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@` output into `(volume_linear, muted)`.
 /// Examples:
 ///   "Volume: 0.00 [MUTED]" -> Some((0.0, true))
@@ -1234,6 +1249,12 @@ Sink Input #809
 \tMute: no
 ";
         assert_eq!(parse_unmuted_sink_inputs(pactl), vec!["807", "809"]);
+
+        let ramp = compute_fade_volumes(0.8, 10);
+        assert_eq!(ramp.len(), 10);
+        assert!(ramp[0] < 0.8 && ramp[0] > 0.5);
+        assert_eq!(*ramp.last().unwrap(), 0.0);
+        assert!(ramp.windows(2).all(|w| w[0] >= w[1]));
     }
 
     #[test]
