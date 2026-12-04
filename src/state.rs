@@ -60,6 +60,177 @@ pub fn compute_heartbeat_on(elapsed: Duration) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct NetSample {
+    pub ok: bool,
+    pub rtt_ms: Option<f32>,
+    pub iface: Option<String>,
+}
+
+/// Pure, hardware-free network quality accumulator for closed-lid sessions.
+#[derive(Debug, Clone, Default)]
+pub struct NetTracker {
+    pub sent: u64,
+    pub ok: u64,
+    pub lost: u64,
+    current_loss_streak: u64,
+    pub max_loss_streak: u64,
+    pub min_rtt_ms: Option<f32>,
+    pub max_rtt_ms: Option<f32>,
+    rtt_sum_ms: f64,
+    rtt_count: u64,
+    pub ifaces: Vec<String>,
+    pub last_sample: Option<NetSample>,
+}
+
+impl NetTracker {
+    pub fn record(&mut self, sample: NetSample) {
+        self.sent += 1;
+        if sample.ok {
+            self.ok += 1;
+            self.current_loss_streak = 0;
+            if let Some(rtt) = sample.rtt_ms {
+                self.min_rtt_ms = Some(self.min_rtt_ms.map_or(rtt, |m| m.min(rtt)));
+                self.max_rtt_ms = Some(self.max_rtt_ms.map_or(rtt, |m| m.max(rtt)));
+                self.rtt_sum_ms += rtt as f64;
+                self.rtt_count += 1;
+            }
+        } else {
+            self.lost += 1;
+            self.current_loss_streak += 1;
+            if self.current_loss_streak > self.max_loss_streak {
+                self.max_loss_streak = self.current_loss_streak;
+            }
+        }
+
+        if let Some(ref iface) = sample.iface {
+            if self.ifaces.last().map(String::as_str) != Some(iface.as_str()) {
+                self.ifaces.push(iface.clone());
+            }
+        }
+
+        self.last_sample = Some(sample);
+    }
+
+    pub fn avg_rtt_ms(&self) -> Option<f32> {
+        if self.rtt_count > 0 {
+            Some((self.rtt_sum_ms / self.rtt_count as f64) as f32)
+        } else {
+            None
+        }
+    }
+
+    pub fn loss_pct(&self) -> f32 {
+        if self.sent == 0 {
+            0.0
+        } else {
+            (self.lost as f32 * 100.0) / self.sent as f32
+        }
+    }
+
+    pub fn format_short(&self) -> Option<String> {
+        let last = self.last_sample.as_ref()?;
+        let via = last
+            .iface
+            .as_deref()
+            .map(|i| format!(" {i}"))
+            .unwrap_or_default();
+        if last.ok {
+            if let Some(rtt) = last.rtt_ms {
+                Some(format!("Net: {rtt:.1}ms{via}"))
+            } else {
+                Some(format!("Net: ok{via}"))
+            }
+        } else {
+            Some(format!("Net: down ({} lost){via}", self.current_loss_streak))
+        }
+    }
+
+    pub fn format_summary(&self, host: &str) -> Option<String> {
+        if self.sent == 0 {
+            return None;
+        }
+        let loss = self.loss_pct();
+        let mut parts = Vec::new();
+        if self.lost > 0 {
+            parts.push(format!(
+                "{}/{} ok ({loss:.1}% loss, max streak {} lost)",
+                self.ok, self.sent, self.max_loss_streak
+            ));
+        } else {
+            parts.push(format!("{}/{} ok (0% loss)", self.ok, self.sent));
+        }
+
+        if let (Some(lo), Some(avg), Some(hi)) =
+            (self.min_rtt_ms, self.avg_rtt_ms(), self.max_rtt_ms)
+        {
+            parts.push(format!("rtt min {lo:.1} / avg {avg:.1} / max {hi:.1} ms"));
+        }
+
+        if !self.ifaces.is_empty() {
+            parts.push(format!("via {}", self.ifaces.join(" -> ")));
+        }
+
+        Some(format!("Net ({host}): {}", parts.join(", ")))
+    }
+}
+
+/// Parses ping RTT in milliseconds from standard Linux `iputils-ping` or macOS `ping` output.
+pub fn parse_ping_rtt_ms(stdout: &str) -> Option<f32> {
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("time=") {
+            let rest = &line[pos + 5..];
+            let num_str = rest.split_whitespace().next()?;
+            let cleaned = num_str.trim_end_matches("ms");
+            if let Ok(v) = cleaned.parse::<f32>() {
+                return Some(v);
+            }
+        } else if let Some(pos) = lower.find("time<") {
+            let rest = &line[pos + 5..];
+            let num_str = rest.split_whitespace().next()?;
+            let cleaned = num_str.trim_end_matches("ms");
+            if let Ok(v) = cleaned.parse::<f32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Parses the outgoing interface name from `ip -o route get <host>` output.
+pub fn parse_ip_route_dev(stdout: &str) -> Option<String> {
+    let mut tokens = stdout.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "dev" {
+            return tokens.next().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Parses the default route interface (lowest metric) from `/proc/net/route`.
+pub fn parse_proc_net_route_default(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        // RTF_UP = 0x1, default route destination = 00000000
+        if dest == "00000000" && (flags & 0x1) != 0 {
+            if best.as_ref().map_or(true, |(m, _)| metric < *m) {
+                best = Some((metric, iface.to_string()));
+            }
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
     Interrupted,
     Timeout,
@@ -667,5 +838,77 @@ mod tests {
         assert!(!compute_heartbeat_on(Duration::from_millis(480)));
         assert!(!compute_heartbeat_on(Duration::from_millis(1999)));
         assert!(compute_heartbeat_on(Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn parse_ping_and_route_helpers() {
+        let linux_ping = "PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.\n64 bytes from 1.1.1.1: icmp_seq=1 ttl=58 time=13.7 ms\n";
+        assert_eq!(parse_ping_rtt_ms(linux_ping), Some(13.7));
+
+        let macos_ping = "64 bytes from 1.1.1.1: icmp_seq=0 ttl=58 time=22.456 ms\n";
+        assert_eq!(parse_ping_rtt_ms(macos_ping), Some(22.456));
+
+        let sub_ms = "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time<1 ms\n";
+        assert_eq!(parse_ping_rtt_ms(sub_ms), Some(1.0));
+        assert_eq!(parse_ping_rtt_ms("100% packet loss"), None);
+
+        let ip_route = "1.1.1.1 via 100.115.121.141 dev wwan0 src 100.115.121.140 uid 1000";
+        assert_eq!(parse_ip_route_dev(ip_route).as_deref(), Some("wwan0"));
+
+        let proc_route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wwan0\t00000000\t8D797364\t0003\t0\t0\t700\t00000000\t0\t0\t0
+wlp0s20f3\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
+";
+        assert_eq!(
+            parse_proc_net_route_default(proc_route).as_deref(),
+            Some("wlp0s20f3")
+        );
+    }
+
+    #[test]
+    fn net_tracker_accumulates_stats_streaks_and_handoffs() {
+        let mut tracker = NetTracker::default();
+        assert_eq!(tracker.format_summary("1.1.1.1"), None);
+
+        tracker.record(NetSample {
+            ok: true,
+            rtt_ms: Some(15.0),
+            iface: Some("wlp0s20f3".to_string()),
+        });
+        tracker.record(NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface: None,
+        });
+        tracker.record(NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface: None,
+        });
+        tracker.record(NetSample {
+            ok: true,
+            rtt_ms: Some(25.0),
+            iface: Some("wwan0".to_string()),
+        });
+        tracker.record(NetSample {
+            ok: true,
+            rtt_ms: Some(20.0),
+            iface: Some("wwan0".to_string()),
+        });
+
+        assert_eq!(tracker.sent, 5);
+        assert_eq!(tracker.ok, 3);
+        assert_eq!(tracker.lost, 2);
+        assert_eq!(tracker.max_loss_streak, 2);
+        assert_eq!(tracker.min_rtt_ms, Some(15.0));
+        assert_eq!(tracker.max_rtt_ms, Some(25.0));
+        assert_eq!(tracker.avg_rtt_ms(), Some(20.0));
+        assert_eq!(tracker.ifaces, vec!["wlp0s20f3", "wwan0"]);
+
+        let summary = tracker.format_summary("1.1.1.1").unwrap();
+        assert!(summary.contains("3/5 ok (40.0% loss, max streak 2 lost)"));
+        assert!(summary.contains("min 15.0 / avg 20.0 / max 25.0 ms"));
+        assert!(summary.contains("via wlp0s20f3 -> wwan0"));
     }
 }

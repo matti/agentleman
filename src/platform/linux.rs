@@ -14,7 +14,10 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
-use crate::state::{PwmStep, compute_blink_on, compute_breathe_step, compute_heartbeat_on};
+use crate::state::{
+    NetSample, PwmStep, compute_blink_on, compute_breathe_step, compute_heartbeat_on,
+    parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
+};
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
 const LID_LED_DIR: &str = "/sys/class/leds/tpacpi::lid_logo_dot";
@@ -500,6 +503,55 @@ fn read_lid_led_on() -> Option<bool> {
     Some(val > 0)
 }
 
+pub fn read_default_net_iface() -> Option<String> {
+    let content = fs::read_to_string("/proc/net/route").ok()?;
+    parse_proc_net_route_default(&content)
+}
+
+fn read_route_iface(host: &str) -> Option<String> {
+    if let Ok(out) = Command::new("ip")
+        .args(["-o", "route", "get", host])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(dev) = parse_ip_route_dev(&text) {
+                return Some(dev);
+            }
+        }
+    }
+    read_default_net_iface()
+}
+
+pub fn ping_once(host: &str) -> NetSample {
+    let iface = read_route_iface(host);
+    let Ok(out) = Command::new("ping")
+        .args(["-n", "-c", "1", "-W", "3", host])
+        .output()
+    else {
+        return NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface,
+        };
+    };
+
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        NetSample {
+            ok: true,
+            rtt_ms: parse_ping_rtt_ms(&text),
+            iface,
+        }
+    } else {
+        NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface,
+        }
+    }
+}
+
 pub fn read_sensors() -> SensorReading {
     let (temp_c, temp_source) = read_temperature();
     let (battery_pct, battery_status, power_watts) = read_battery();
@@ -507,6 +559,7 @@ pub fn read_sensors() -> SensorReading {
     let (display_on, display_detail) = read_internal_display();
     let power_profile = read_power_profile();
     let lid_led_on = read_lid_led_on();
+    let net_iface = read_default_net_iface();
 
     SensorReading {
         temp_c,
@@ -519,6 +572,7 @@ pub fn read_sensors() -> SensorReading {
         display_detail,
         power_profile,
         lid_led_on,
+        net_iface,
     }
 }
 

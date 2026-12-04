@@ -13,6 +13,7 @@ pub struct SensorReading {
     pub display_detail: Option<String>,
     pub power_profile: Option<String>,
     pub lid_led_on: Option<bool>,
+    pub net_iface: Option<String>,
 }
 
 impl SensorReading {

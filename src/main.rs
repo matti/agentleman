@@ -4,7 +4,7 @@ mod state;
 
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,7 +13,83 @@ use clap::{Parser, ValueEnum};
 
 use common::{LidLedMode, WakeConfig, format_duration, parse_duration};
 use platform::WakeGuard;
-use state::{GuardConfig, GuardState, LidAction, LidTestTracker, StopReason};
+use state::{GuardConfig, GuardState, LidAction, LidTestTracker, NetTracker, StopReason};
+
+struct NetProbeGuard {
+    host: String,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    tracker: Arc<Mutex<NetTracker>>,
+}
+
+impl NetProbeGuard {
+    fn start(host: String, interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(NetTracker::default()));
+        let stop_bg = Arc::clone(&stop);
+        let tracker_bg = Arc::clone(&tracker);
+        let host_bg = host.clone();
+
+        let _ = thread::Builder::new()
+            .name("net-probe".to_string())
+            .spawn(move || {
+                // Brief initial delay after lid close so network/lid transition settles
+                if !sleep_probe(Duration::from_secs(1), &stop_bg) {
+                    return;
+                }
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let sample = platform::ping_once(&host_bg);
+                    if let Ok(mut t) = tracker_bg.lock() {
+                        t.record(sample);
+                    }
+                    if !sleep_probe(interval, &stop_bg) {
+                        break;
+                    }
+                }
+            });
+
+        Self {
+            host,
+            started: Instant::now(),
+            stop,
+            tracker,
+        }
+    }
+
+    fn latest_short(&self) -> Option<String> {
+        self.tracker.lock().ok()?.format_short()
+    }
+
+    fn finish(self) -> (Duration, Option<String>) {
+        self.stop.store(true, Ordering::SeqCst);
+        let elapsed = self.started.elapsed();
+        let summary = self
+            .tracker
+            .lock()
+            .ok()
+            .and_then(|t| t.format_summary(&self.host));
+        (elapsed, summary)
+    }
+}
+
+impl Drop for NetProbeGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn sleep_probe(total: Duration, stop: &AtomicBool) -> bool {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= end {
+            return true;
+        }
+        let step = (end - now).min(Duration::from_millis(100));
+        thread::sleep(step);
+    }
+    false
+}
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliLidLedMode {
@@ -80,6 +156,14 @@ struct Cli {
     /// ThinkPad lid logo dot LED mode while active (ignored if hardware is absent)
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
+
+    /// Host to ping while the lid is closed to instrument network connectivity
+    #[arg(long, default_value = "1.1.1.1")]
+    ping_host: String,
+
+    /// Seconds between closed-lid network pings (0 = disabled)
+    #[arg(long, default_value_t = 15)]
+    ping_interval: u64,
 
     /// Print current sensor readings and exit
     #[arg(long)]
@@ -177,10 +261,17 @@ fn main() -> ExitCode {
 
     let initial_lid = platform::read_lid_closed();
     let mut state = GuardState::new(cli.guard_config(max_duration), initial_lid);
+    let mut net_probe: Option<NetProbeGuard> = None;
     if state.is_closed_lid_engaged() {
         let closed_prot = guard.engage_closed_lid();
         protection.summary.extend(closed_prot.summary);
         protection.warnings.extend(closed_prot.warnings);
+        if cli.ping_interval > 0 {
+            net_probe = Some(NetProbeGuard::start(
+                cli.ping_host.clone(),
+                Duration::from_secs(cli.ping_interval),
+            ));
+        }
     }
 
     let show_live = !cli.quiet && !has_child;
@@ -222,10 +313,15 @@ fn main() -> ExitCode {
         }
         println!("  Inhibits : {protection}");
         println!(
-            "  On close : power-saver {} | lid-led {} | lock {} | temp {} | battery {}",
+            "  On close : power-saver {} | lid-led {} | lock {} | ping {} | temp {} | battery {}",
             if cli.no_power_saver { "off" } else { "on" },
             LidLedMode::from(cli.lid_led).as_str(),
             if cli.no_lock_on_lid { "no" } else { "yes" },
+            if cli.ping_interval > 0 {
+                format!("{} every {}s", cli.ping_host, cli.ping_interval)
+            } else {
+                "off".to_string()
+            },
             if cli.max_temp > 0.0 {
                 format!("<= {:.0} °C ({}s grace)", cli.max_temp, cli.temp_grace)
             } else {
@@ -299,6 +395,12 @@ fn main() -> ExitCode {
         match state.on_lid_reading(platform::read_lid_closed()) {
             LidAction::EnteredClosed { lock_screen } => {
                 let closed_prot = guard.engage_closed_lid();
+                if cli.ping_interval > 0 && net_probe.is_none() {
+                    net_probe = Some(NetProbeGuard::start(
+                        cli.ping_host.clone(),
+                        Duration::from_secs(cli.ping_interval),
+                    ));
+                }
                 let lock_res = if lock_screen {
                     Some(platform::lock_screen())
                 } else {
@@ -337,6 +439,7 @@ fn main() -> ExitCode {
             }
             LidAction::EnteredOpen { wake_prompt } => {
                 guard.disengage_closed_lid();
+                let net_report = net_probe.take().map(NetProbeGuard::finish);
                 if wake_prompt {
                     thread::spawn(|| {
                         let _ = platform::wake_unlock_prompt();
@@ -350,7 +453,20 @@ fn main() -> ExitCode {
                         "[{}] Lid opened -> restored power profile and lid LED (armed)",
                         format_duration(elapsed)
                     );
+                    if let Some((closed_dur, Some(summary))) = net_report {
+                        println!(
+                            "        Closed {} | {summary}",
+                            format_duration(closed_dur)
+                        );
+                    }
                     printed_status_line = false;
+                } else if has_child && !cli.quiet {
+                    if let Some((closed_dur, Some(summary))) = net_report {
+                        eprintln!(
+                            "[agentleman] lid opened (closed {}) | {summary}",
+                            format_duration(closed_dur)
+                        );
+                    }
                 }
             }
             LidAction::None => {}
@@ -380,8 +496,13 @@ fn main() -> ExitCode {
                 } else {
                     ""
                 };
+                let net_part = net_probe
+                    .as_ref()
+                    .and_then(NetProbeGuard::latest_short)
+                    .map(|s| format!(" | {s}"))
+                    .unwrap_or_default();
                 print!(
-                    "\r\x1b[2K[{elapsed_str}{timer_part}] {}{heat_warn}",
+                    "\r\x1b[2K[{elapsed_str}{timer_part}] {}{net_part}{heat_warn}",
                     reading.format_short()
                 );
                 let _ = io::stdout().flush();
@@ -394,6 +515,22 @@ fn main() -> ExitCode {
 
     if show_live && printed_status_line {
         println!();
+    }
+
+    if let Some(probe) = net_probe.take() {
+        let (closed_dur, summary) = probe.finish();
+        if !cli.quiet {
+            if let Some(s) = summary {
+                if has_child {
+                    eprintln!(
+                        "[agentleman] closed {} | {s}",
+                        format_duration(closed_dur)
+                    );
+                } else {
+                    println!("  Closed {} | {s}", format_duration(closed_dur));
+                }
+            }
+        }
     }
 
     // Always release inhibitors and restore power profile BEFORE suspending
@@ -522,6 +659,9 @@ fn print_status() {
             if on { "on" } else { "off" }
         );
     }
+    if let Some(ref iface) = reading.net_iface {
+        println!("  Network : {iface}");
+    }
 }
 
 fn run_lid_test(cli: &Cli) -> ExitCode {
@@ -613,12 +753,21 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
 
     let start_reading = platform::read_sensors();
     let mut tracker = LidTestTracker::new(cli.guard_config(None), &start_reading);
+    let mut net_probe = if cli.ping_interval > 0 {
+        Some(NetProbeGuard::start(
+            cli.ping_host.clone(),
+            Duration::from_secs(cli.ping_interval),
+        ))
+    } else {
+        None
+    };
     let mut last_sensor_sample = Instant::now() - Duration::from_secs(2);
     let mut safety_abort: Option<StopReason> = None;
     let mut wake_handle = None;
 
     loop {
         if stop_flag.load(Ordering::SeqCst) {
+            drop(net_probe.take());
             guard.release();
             println!("\nTest cancelled, guards released.");
             return ExitCode::SUCCESS;
@@ -661,6 +810,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
     let wall_elapsed = SystemTime::now()
         .duration_since(closed_wall)
         .unwrap_or(awake_elapsed);
+    let net_summary = net_probe.take().and_then(|p| p.finish().1);
     let end_reading = platform::read_sensors();
 
     guard.release();
@@ -756,6 +906,9 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
             .power_profile
             .unwrap_or_else(|| "?".to_string());
         println!("  Profile    : {prof} (restored -> {after_prof})");
+    }
+    if let Some(net) = net_summary {
+        println!("  Network    : {net}");
     }
     println!("  Guards     : released.");
 

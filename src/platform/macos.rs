@@ -1,6 +1,7 @@
 use std::process::{Child, Command, Stdio};
 
 use crate::common::{ActiveProtection, SensorReading, WakeConfig};
+use crate::state::{NetSample, parse_ping_rtt_ms};
 
 pub struct WakeGuard {
     caffeinate: Option<Child>,
@@ -83,6 +84,57 @@ pub fn read_sensors() -> SensorReading {
         display_detail: None,
         power_profile: None,
         lid_led_on: None,
+        net_iface: read_route_iface("1.1.1.1"),
+    }
+}
+
+fn read_route_iface(host: &str) -> Option<String> {
+    let out = Command::new("route")
+        .args(["-n", "get", host])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let iface = rest.trim();
+            if !iface.is_empty() {
+                return Some(iface.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn ping_once(host: &str) -> NetSample {
+    let iface = read_route_iface(host);
+    let Ok(out) = Command::new("ping")
+        .args(["-n", "-c", "1", "-t", "3", host])
+        .output()
+    else {
+        return NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface,
+        };
+    };
+
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        NetSample {
+            ok: true,
+            rtt_ms: parse_ping_rtt_ms(&text),
+            iface,
+        }
+    } else {
+        NetSample {
+            ok: false,
+            rtt_ms: None,
+            iface,
+        }
     }
 }
 

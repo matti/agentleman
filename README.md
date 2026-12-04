@@ -15,6 +15,7 @@ While the lid is **open**, `agentleman` stays quietly armed (only holding sleep/
   - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback), and dismisses the GNOME lock-screen clock curtain when the lid reopens so the password and fingerprint prompt are immediately ready (via `/dev/uinput` when writable).
   - Holds the `power-saver` profile (`UPower.PowerProfiles.HoldProfile`) while the lid is closed to reduce backpack heat, and restores the previous profile immediately when the lid opens or on exit.
   - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while the lid is closed without root (via `systemd-logind` `SetBrightness`) and restores it when the lid opens or on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
+  - **Closed-lid network instrumentation:** pings a target host (default `1.1.1.1` every `15s`) while the lid is closed, tracks RTT (min/avg/max), packet loss, longest outage streak, and outgoing interface handoffs (e.g. `wlp0s20f3 -> wwan0`), and prints a summary as soon as the lid reopens.
   - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold while the lid is closed (default `85 °C` for `15s`).
   - **Battery guard:** releases inhibitors and suspends if the battery discharges to or below the threshold while the lid is closed (default `15%`).
   - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, the laptop suspends automatically.
@@ -45,6 +46,8 @@ agentleman --help              # show all flags
 | `--no-wake-prompt` | off | Do not wake the lock-screen password/fingerprint prompt when the lid opens |
 | `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
 | `--lid-led <MODE>` | `heartbeat` | ThinkPad lid logo dot LED mode: `heartbeat`, `blink`, `breathe`, or `off` |
+| `--ping-host <HOST>` | `1.1.1.1` | Host to ping while the lid is closed to measure network connectivity |
+| `--ping-interval <SEC>` | `15` | Seconds between closed-lid pings (`0` disables) |
 | `--status` | off | Print current sensor readings and exit |
 | `--test` | off | Run interactive lid-close verification test |
 | `-q, --quiet` | off | Suppress live status bar |
