@@ -12,17 +12,23 @@ use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
+use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::state::{
-    NetSample, PwmStep, SoundKind, compute_breathe_step, compute_fade_volumes, generate_sound_pcm,
-    next_blink_state, next_heartbeat_state, parse_ip_route_dev, parse_ping_rtt_ms,
+    DEFAULT_EC_PATH, NetSample, PwmStep, SideLedState, SoundKind, compute_breathe_step,
+    compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm, next_blink_state,
+    next_heartbeat_state, normalize_acpi_ec_path, parse_ip_route_dev, parse_ping_rtt_ms,
     parse_proc_net_route_default, parse_unmuted_sink_inputs, parse_wpctl_volume,
-    should_disable_bluetooth, should_disable_idle_wifi,
+    select_side_led_state, should_disable_bluetooth, should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
 const LID_LED_DIR: &str = "/sys/class/leds/tpacpi::lid_logo_dot";
 const IBM_LED_PROC: &str = "/proc/acpi/ibm/led";
+const ACPI_CALL_PATH: &str = "/proc/acpi/call";
+const SIDE_ORANGE_EC_IDX: u8 = 1;
+const SIDE_WHITE_EC_IDX: u8 = 2;
+const EC_LED_OFF: u8 = 0x00;
+const EC_LED_BLINK: u8 = 0xc0;
 
 struct PowerProfileHold {
     dest: &'static str,
@@ -61,6 +67,153 @@ impl LidLedGuard {
     }
 }
 
+enum SideLedBackend {
+    AcpiCall { ec_path: String },
+    SudoBlinkpad,
+}
+
+struct SideLedController {
+    backend: SideLedBackend,
+    current: SideLedState,
+}
+
+impl SideLedController {
+    fn probe() -> Option<Self> {
+        if !Path::new(ACPI_CALL_PATH).exists() {
+            return None;
+        }
+        if OpenOptions::new().write(true).open(ACPI_CALL_PATH).is_ok() {
+            let ec_path = discover_ec_path().unwrap_or_else(|| DEFAULT_EC_PATH.to_string());
+            return Some(Self {
+                backend: SideLedBackend::AcpiCall { ec_path },
+                current: SideLedState::Off,
+            });
+        }
+        // Fallback: passwordless sudo for blinkpad if configured by user
+        let ok = Command::new("sudo")
+            .args(["-n", "blinkpad", "list"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(Self {
+                backend: SideLedBackend::SudoBlinkpad,
+                current: SideLedState::Off,
+            });
+        }
+        None
+    }
+
+    fn set_state(&mut self, state: SideLedState) {
+        if self.current == state {
+            return;
+        }
+        match &self.backend {
+            SideLedBackend::AcpiCall { ec_path } => match state {
+                SideLedState::Off => {
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_OFF),
+                    );
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_OFF),
+                    );
+                }
+                SideLedState::WhiteBlink => {
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_OFF),
+                    );
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_BLINK),
+                    );
+                }
+                SideLedState::OrangeBlink => {
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_OFF),
+                    );
+                    let _ = fs::write(
+                        ACPI_CALL_PATH,
+                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_BLINK),
+                    );
+                }
+            },
+            SideLedBackend::SudoBlinkpad => match state {
+                SideLedState::Off => {
+                    run_sudo_blinkpad(&["off", "side-orange"]);
+                    run_sudo_blinkpad(&["off", "side-white"]);
+                }
+                SideLedState::WhiteBlink => {
+                    run_sudo_blinkpad(&["off", "side-orange"]);
+                    run_sudo_blinkpad(&["blink", "side-white"]);
+                }
+                SideLedState::OrangeBlink => {
+                    run_sudo_blinkpad(&["off", "side-white"]);
+                    run_sudo_blinkpad(&["blink", "side-orange"]);
+                }
+            },
+        }
+        self.current = state;
+    }
+}
+
+fn run_sudo_blinkpad(args: &[&str]) {
+    let _ = Command::new("sudo")
+        .arg("-n")
+        .arg("blinkpad")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn discover_ec_path() -> Option<String> {
+    fn walk(dir: &Path, depth: usize) -> Option<String> {
+        if depth == 0 {
+            return None;
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("PNP0C09:") {
+                if let Ok(raw) = fs::read_to_string(path.join("path")) {
+                    return Some(normalize_acpi_ec_path(&raw));
+                }
+            } else if (name_str.starts_with("LNXSYBUS")
+                || name_str.starts_with("PNP0A08")
+                || name_str.starts_with("device:"))
+                && path.is_dir()
+            {
+                if let Some(found) = walk(&path, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(Path::new("/sys/devices/LNXSYSTM:00"), 5)
+}
+
+fn read_side_led_status() -> Option<String> {
+    if !Path::new(ACPI_CALL_PATH).exists() {
+        return None;
+    }
+    if OpenOptions::new().write(true).open(ACPI_CALL_PATH).is_ok() {
+        Some("ready (/proc/acpi/call, white/orange)".to_string())
+    } else {
+        Some("needs write access to /proc/acpi/call".to_string())
+    }
+}
+
 pub struct WakeGuard {
     cfg: WakeConfig,
     why: String,
@@ -70,6 +223,7 @@ pub struct WakeGuard {
     gnome_inhibit_cookie: Option<u32>,
     power_profile_hold: Option<PowerProfileHold>,
     lid_led_guard: Option<LidLedGuard>,
+    side_led: Option<SideLedController>,
     disabled_bt_adapters: Vec<String>,
     saved_kbd_backlight: Option<i32>,
     disabled_wifi: bool,
@@ -135,6 +289,7 @@ impl WakeGuard {
             gnome_inhibit_cookie: gnome_cookie,
             power_profile_hold: None,
             lid_led_guard: None,
+            side_led: None,
             disabled_bt_adapters: Vec::new(),
             saved_kbd_backlight: None,
             disabled_wifi: false,
@@ -206,11 +361,33 @@ impl WakeGuard {
             }
         }
 
+        if self.cfg.side_led != SideLedMode::Off {
+            if let Some(mut ctrl) = SideLedController::probe() {
+                let initial = select_side_led_state(self.cfg.side_led, false, false, false);
+                ctrl.set_state(initial);
+                self.side_led = Some(ctrl);
+                summary.push(format!("side-led ({})", self.cfg.side_led.as_str()));
+            }
+        }
+
         ActiveProtection { summary, warnings }
     }
 
+    /// Updates the ThinkPad dual-color USB-C side LED while closed (white = healthy,
+    /// orange = network down / hot / low battery). No-op if not engaged or unavailable.
+    pub fn update_side_led(&mut self, net_down: bool, overheat_warn: bool, low_battery_warn: bool) {
+        if !self.closed_lid_engaged {
+            return;
+        }
+        if let Some(ref mut ctrl) = self.side_led {
+            let desired =
+                select_side_led_state(self.cfg.side_led, net_down, overheat_warn, low_battery_warn);
+            ctrl.set_state(desired);
+        }
+    }
+
     /// Disengages closed-lid protections (restores power profile, Bluetooth, keyboard backlight,
-    /// Wi-Fi, and lid LED). Idempotent if not currently engaged.
+    /// Wi-Fi, lid LED, and side LED). Idempotent if not currently engaged.
     pub fn disengage_closed_lid(&mut self) {
         if !self.closed_lid_engaged {
             return;
@@ -219,6 +396,9 @@ impl WakeGuard {
 
         if let Some(mut led) = self.lid_led_guard.take() {
             led.stop();
+        }
+        if let Some(mut side) = self.side_led.take() {
+            side.set_state(SideLedState::Off);
         }
 
         if let Some(conn) = self.system_conn.as_ref() {
@@ -858,6 +1038,7 @@ pub fn read_sensors_ex(include_dbus_profile: bool) -> SensorReading {
         None
     };
     let lid_led_on = read_lid_led_on();
+    let side_led_status = read_side_led_status();
     let net_iface = read_default_net_iface();
 
     SensorReading {
@@ -871,6 +1052,7 @@ pub fn read_sensors_ex(include_dbus_profile: bool) -> SensorReading {
         display_detail,
         power_profile,
         lid_led_on,
+        side_led_status,
         net_iface,
     }
 }

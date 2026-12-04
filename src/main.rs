@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Parser, ValueEnum};
 
-use common::{LidLedMode, SensorReading, WakeConfig, format_duration, parse_duration};
+use common::{LidLedMode, SensorReading, SideLedMode, WakeConfig, format_duration, parse_duration};
 use platform::WakeGuard;
 use state::{
     ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction,
@@ -228,6 +228,13 @@ impl NetProbeGuard {
         self.tracker.lock().ok()?.format_short()
     }
 
+    fn is_down(&self) -> bool {
+        self.tracker
+            .lock()
+            .map(|t| t.is_latest_down())
+            .unwrap_or(false)
+    }
+
     fn finish(self) -> (Duration, NetTracker) {
         self.signal_stop();
         let elapsed = self.started.elapsed();
@@ -279,6 +286,29 @@ impl From<CliLidLedMode> for LidLedMode {
             CliLidLedMode::Blink => LidLedMode::Blink,
             CliLidLedMode::Breathe => LidLedMode::Breathe,
             CliLidLedMode::Off => LidLedMode::Off,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliSideLedMode {
+    /// White blink when healthy, orange blink if net is down, CPU is hot, or battery is low
+    Auto,
+    /// Always blink white (EC LED 2) while closed
+    White,
+    /// Always blink orange (EC LED 1) while closed
+    Orange,
+    /// Do not touch the side LED
+    Off,
+}
+
+impl From<CliSideLedMode> for SideLedMode {
+    fn from(m: CliSideLedMode) -> Self {
+        match m {
+            CliSideLedMode::Auto => SideLedMode::Auto,
+            CliSideLedMode::White => SideLedMode::White,
+            CliSideLedMode::Orange => SideLedMode::Orange,
+            CliSideLedMode::Off => SideLedMode::Off,
         }
     }
 }
@@ -346,6 +376,10 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
 
+    /// ThinkPad USB-C side LED mode while closed (requires writable /proc/acpi/call or sudo -n blinkpad)
+    #[arg(long, value_enum, default_value_t = CliSideLedMode::Auto)]
+    side_led: CliSideLedMode,
+
     /// Host to ping while the lid is closed to instrument network connectivity
     #[arg(long, default_value = "1.1.1.1")]
     ping_host: String,
@@ -376,6 +410,7 @@ impl Cli {
         WakeConfig {
             power_saver: !self.no_power_saver,
             lid_led: self.lid_led.into(),
+            side_led: self.side_led.into(),
             bluetooth_off_if_idle: !self.no_bluetooth_off,
             kbd_backlight_off: !self.no_kbd_off,
             wifi_off_if_idle: !self.no_wifi_off,
@@ -545,6 +580,10 @@ fn main() -> ExitCode {
         let led_mode = LidLedMode::from(cli.lid_led);
         if led_mode != LidLedMode::Off {
             on_close.push(format!("lid-led {}", led_mode.as_str()));
+        }
+        let side_mode = SideLedMode::from(cli.side_led);
+        if side_mode != SideLedMode::Off {
+            on_close.push(format!("side-led {}", side_mode.as_str()));
         }
         if cli.ping_interval > 0 {
             on_close.push(format!("ping {}/{}s", cli.ping_host, cli.ping_interval));
@@ -720,6 +759,19 @@ fn main() -> ExitCode {
             let eval = state.on_sensor_sample(elapsed, &reading);
             if let Some(reason) = eval.stop {
                 break reason;
+            }
+
+            if lid_closed {
+                let net_down = net_probe
+                    .as_ref()
+                    .map(NetProbeGuard::is_down)
+                    .unwrap_or(false);
+                let low_batt_warn = cli.min_battery > 0
+                    && reading.is_discharging()
+                    && reading
+                        .battery_pct
+                        .is_some_and(|pct| pct <= cli.min_battery.saturating_add(10));
+                guard.update_side_led(net_down, eval.overheat_warning, low_batt_warn);
             }
 
             if show_live {
@@ -920,6 +972,9 @@ fn print_status() {
             if on { "on" } else { "off" },
             style.dim("(tpacpi::lid_logo_dot)")
         );
+    }
+    if let Some(ref side) = reading.side_led_status {
+        println!("  {}  {side}", style.dim("sideled"));
     }
     if let Some(ref iface) = reading.net_iface {
         println!("  {}  {iface}", style.dim("network"));

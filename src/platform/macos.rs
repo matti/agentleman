@@ -49,6 +49,8 @@ impl WakeGuard {
         }
     }
 
+    pub fn update_side_led(&mut self, _net_down: bool, _overheat_warn: bool, _low_battery_warn: bool) {}
+
     pub fn disengage_closed_lid(&mut self) {}
 
     pub fn release(mut self) {
@@ -88,6 +90,7 @@ pub fn read_sensors_ex(_include_dbus_profile: bool) -> SensorReading {
         display_detail: None,
         power_profile: None,
         lid_led_on: None,
+        side_led_status: None,
         net_iface: read_route_iface("1.1.1.1"),
     }
 }

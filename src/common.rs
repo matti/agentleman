@@ -13,6 +13,7 @@ pub struct SensorReading {
     pub display_detail: Option<String>,
     pub power_profile: Option<String>,
     pub lid_led_on: Option<bool>,
+    pub side_led_status: Option<String>,
     pub net_iface: Option<String>,
 }
 
@@ -44,10 +45,30 @@ impl LidLedMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideLedMode {
+    Auto,
+    White,
+    Orange,
+    Off,
+}
+
+impl SideLedMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SideLedMode::Auto => "auto",
+            SideLedMode::White => "white",
+            SideLedMode::Orange => "orange",
+            SideLedMode::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WakeConfig {
     pub power_saver: bool,
     pub lid_led: LidLedMode,
+    pub side_led: SideLedMode,
     pub bluetooth_off_if_idle: bool,
     pub kbd_backlight_off: bool,
     pub wifi_off_if_idle: bool,

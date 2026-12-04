@@ -1,7 +1,71 @@
 use std::f64::consts::PI;
 use std::time::Duration;
 
-use crate::common::SensorReading;
+use crate::common::{SensorReading, SideLedMode};
+
+pub const DEFAULT_EC_PATH: &str = r"\_SB.PC00.LPCB.EC";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideLedState {
+    Off,
+    WhiteBlink,
+    OrangeBlink,
+}
+
+/// Pure policy mapping closed-lid health signals to the dual-color ThinkPad USB-C side LED:
+/// - `Auto`: white blink when healthy, orange blink when network is down, CPU is hot, or battery is low.
+pub fn select_side_led_state(
+    mode: SideLedMode,
+    net_down: bool,
+    overheat_warn: bool,
+    low_battery_warn: bool,
+) -> SideLedState {
+    match mode {
+        SideLedMode::Off => SideLedState::Off,
+        SideLedMode::White => SideLedState::WhiteBlink,
+        SideLedMode::Orange => SideLedState::OrangeBlink,
+        SideLedMode::Auto => {
+            if net_down || overheat_warn || low_battery_warn {
+                SideLedState::OrangeBlink
+            } else {
+                SideLedState::WhiteBlink
+            }
+        }
+    }
+}
+
+/// Normalizes an ACPI EC path read from sysfs (e.g. `\_SB_.PC00.LPCB.EC__`)
+/// into the clean form `\_SB.PC00.LPCB.EC`.
+pub fn normalize_acpi_ec_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_EC_PATH.to_string();
+    }
+    let has_leading_slash = trimmed.starts_with('\\');
+    let body = trimmed.trim_start_matches('\\');
+    let segments: Vec<&str> = body
+        .split('.')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let stripped = seg.trim_end_matches('_');
+            if stripped.is_empty() { seg } else { stripped }
+        })
+        .collect();
+    if segments.is_empty() {
+        return DEFAULT_EC_PATH.to_string();
+    }
+    if has_leading_slash {
+        format!(r"\{}", segments.join("."))
+    } else {
+        segments.join(".")
+    }
+}
+
+/// Formats a `/proc/acpi/call` command for the ThinkPad EC `LED` method
+/// (`0x00` = off, `0x80` = on, `0xc0` = hardware blink).
+pub fn format_acpi_led_cmd(ec_path: &str, index: u8, mode_byte: u8) -> String {
+    format!("{ec_path}.LED {index} 0x{mode_byte:02x}\n")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PwmStep {
@@ -355,6 +419,10 @@ impl NetTracker {
         } else {
             (self.lost as f32 * 100.0) / self.sent as f32
         }
+    }
+
+    pub fn is_latest_down(&self) -> bool {
+        self.last_sample.as_ref().is_some_and(|s| !s.ok)
     }
 
     pub fn format_short(&self) -> Option<String> {
@@ -1255,6 +1323,47 @@ Sink Input #809
         assert!(ramp[0] < 0.8 && ramp[0] > 0.5);
         assert_eq!(*ramp.last().unwrap(), 0.0);
         assert!(ramp.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn side_led_policy_and_acpi_helpers() {
+        assert_eq!(
+            select_side_led_state(SideLedMode::Auto, false, false, false),
+            SideLedState::WhiteBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::Auto, true, false, false),
+            SideLedState::OrangeBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::Auto, false, true, false),
+            SideLedState::OrangeBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::Auto, false, false, true),
+            SideLedState::OrangeBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::White, true, true, true),
+            SideLedState::WhiteBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::Orange, false, false, false),
+            SideLedState::OrangeBlink
+        );
+        assert_eq!(
+            select_side_led_state(SideLedMode::Off, true, true, true),
+            SideLedState::Off
+        );
+
+        assert_eq!(
+            normalize_acpi_ec_path(r"\_SB_.PC00.LPCB.EC__"),
+            r"\_SB.PC00.LPCB.EC"
+        );
+        assert_eq!(
+            format_acpi_led_cmd(r"\_SB.PC00.LPCB.EC", 2, 0xc0),
+            "\\_SB.PC00.LPCB.EC.LED 2 0xc0\n"
+        );
     }
 
     #[test]
