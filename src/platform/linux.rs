@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
@@ -775,6 +777,158 @@ pub fn lock_screen() -> Result<(), String> {
     } else {
         Err(format!("loginctl lock-session exited with: {status}"))
     }
+}
+
+fn is_screen_locked() -> bool {
+    let Ok(sconn) = Connection::session() else {
+        return false;
+    };
+    let Ok(reply) = sconn.call_method(
+        Some("org.gnome.ScreenSaver"),
+        "/org/gnome/ScreenSaver",
+        Some("org.gnome.ScreenSaver"),
+        "GetActive",
+        &(),
+    ) else {
+        return false;
+    };
+    reply.body().deserialize::<bool>().unwrap_or(false)
+}
+
+#[repr(C)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct UinputSetup {
+    id: InputId,
+    name: [u8; 80],
+    ff_effects_max: u32,
+}
+
+#[repr(C)]
+struct InputEvent {
+    time: libc::timeval,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+/// Dismisses GNOME's lock-screen clock curtain when the lid opens so the password
+/// and fingerprint prompt are immediately active without an extra keypress.
+/// Uses a temporary `/dev/uinput` keyboard to tap `KEY_LEFTCTRL` only while
+/// `org.gnome.ScreenSaver.GetActive` is true. Silently skipped if `/dev/uinput`
+/// is not writable.
+pub fn wake_unlock_prompt() -> Result<(), String> {
+    if !is_screen_locked() {
+        return Ok(());
+    }
+
+    let mut file = match OpenOptions::new().write(true).open("/dev/uinput") {
+        Ok(f) => f,
+        Err(_) => return Ok(()),
+    };
+
+    const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564_u32 as libc::Ioctl;
+    const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565_u32 as libc::Ioctl;
+    const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503_u32 as libc::Ioctl;
+    const UI_DEV_CREATE: libc::Ioctl = 0x0000_5501_u32 as libc::Ioctl;
+    const UI_DEV_DESTROY: libc::Ioctl = 0x0000_5502_u32 as libc::Ioctl;
+
+    const EV_SYN: u16 = 0;
+    const EV_KEY: u16 = 1;
+    const SYN_REPORT: u16 = 0;
+    const KEY_LEFTCTRL: u16 = 29;
+
+    let fd = file.as_raw_fd();
+
+    let mut name = [0u8; 80];
+    let label = b"agentleman-wake";
+    name[..label.len()].copy_from_slice(label);
+    let setup = UinputSetup {
+        id: InputId {
+            bustype: 0x03, // BUS_USB
+            vendor: 0x1234,
+            product: 0x5678,
+            version: 1,
+        },
+        name,
+        ff_effects_max: 0,
+    };
+
+    unsafe {
+        if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0 {
+            return Err("uinput UI_SET_EVBIT failed".to_string());
+        }
+        if libc::ioctl(fd, UI_SET_KEYBIT, KEY_LEFTCTRL as libc::c_int) < 0 {
+            return Err("uinput UI_SET_KEYBIT failed".to_string());
+        }
+        if libc::ioctl(fd, UI_DEV_SETUP, &setup as *const UinputSetup) < 0 {
+            return Err("uinput UI_DEV_SETUP failed".to_string());
+        }
+        if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+            return Err("uinput UI_DEV_CREATE failed".to_string());
+        }
+    }
+
+    let send_ev = |f: &mut File, type_: u16, code: u16, value: i32| {
+        let ev = InputEvent {
+            time: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            type_,
+            code,
+            value,
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ev as *const InputEvent) as *const u8,
+                std::mem::size_of::<InputEvent>(),
+            )
+        };
+        let _ = f.write_all(bytes);
+    };
+
+    let tap_ctrl = |f: &mut File| {
+        send_ev(f, EV_KEY, KEY_LEFTCTRL, 1);
+        send_ev(f, EV_SYN, SYN_REPORT, 0);
+        thread::sleep(Duration::from_millis(20));
+        send_ev(f, EV_KEY, KEY_LEFTCTRL, 0);
+        send_ev(f, EV_SYN, SYN_REPORT, 0);
+    };
+
+    // Wait briefly for libinput/Mutter to register the virtual device and the panel to wake up
+    let wait_start = Instant::now();
+    thread::sleep(Duration::from_millis(200));
+    while wait_start.elapsed() < Duration::from_millis(900) {
+        if read_internal_display().0 == Some(true) {
+            thread::sleep(Duration::from_millis(120));
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Tap 1: wake lightbox / lift clock curtain; Tap 2: lift curtain if tap 1 only woke lightbox.
+    // GNOME ignores KEY_LEFTCTRL when the unlock prompt is already open.
+    if is_screen_locked() {
+        tap_ctrl(&mut file);
+        thread::sleep(Duration::from_millis(250));
+        if is_screen_locked() {
+            tap_ctrl(&mut file);
+        }
+    }
+
+    thread::sleep(Duration::from_millis(40));
+    unsafe {
+        let _ = libc::ioctl(fd, UI_DEV_DESTROY);
+    }
+
+    Ok(())
 }
 
 pub fn suspend_system() -> Result<(), String> {

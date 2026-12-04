@@ -13,7 +13,7 @@ use clap::{Parser, ValueEnum};
 
 use common::{LidLedMode, WakeConfig, format_duration, parse_duration};
 use platform::WakeGuard;
-use state::{GuardConfig, GuardState, LidTestTracker, StopReason};
+use state::{GuardConfig, GuardState, LidAction, LidTestTracker, StopReason};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliLidLedMode {
@@ -69,6 +69,10 @@ struct Cli {
     #[arg(long)]
     no_lock_on_lid: bool,
 
+    /// Do not wake the lock-screen login/fingerprint prompt when the lid opens
+    #[arg(long)]
+    no_wake_prompt: bool,
+
     /// Do not suspend after a safety trip, timeout, or finished command (only release inhibitors)
     #[arg(long)]
     no_suspend: bool,
@@ -110,6 +114,7 @@ impl Cli {
             },
             max_duration,
             lock_on_lid: !self.no_lock_on_lid,
+            wake_prompt_on_open: !self.no_wake_prompt,
             suspend_on_exit: !self.no_suspend,
         }
     }
@@ -267,25 +272,35 @@ fn main() -> ExitCode {
             break StopReason::Timeout;
         }
 
-        // 4. Fast lid check (~250ms cadence) -> lock screen immediately on open -> closed
-        if state.on_lid_reading(platform::read_lid_closed()) {
-            let lock_res = platform::lock_screen();
-            if show_live {
-                if printed_status_line {
-                    print!("\r\x1b[2K");
+        // 4. Fast lid check (~250ms cadence):
+        //    open -> closed: lock screen immediately
+        //    closed -> open: wake lock-screen password/fingerprint prompt
+        match state.on_lid_reading(platform::read_lid_closed()) {
+            LidAction::LockScreen => {
+                let lock_res = platform::lock_screen();
+                if show_live {
+                    if printed_status_line {
+                        print!("\r\x1b[2K");
+                    }
+                    match lock_res {
+                        Ok(()) => println!(
+                            "[{}] Lid closed -> screen locked (staying awake)",
+                            format_duration(elapsed)
+                        ),
+                        Err(e) => eprintln!(
+                            "[{}] Lid closed, but screen lock failed: {e}",
+                            format_duration(elapsed)
+                        ),
+                    }
+                    printed_status_line = false;
                 }
-                match lock_res {
-                    Ok(()) => println!(
-                        "[{}] Lid closed -> screen locked (staying awake)",
-                        format_duration(elapsed)
-                    ),
-                    Err(e) => eprintln!(
-                        "[{}] Lid closed, but screen lock failed: {e}",
-                        format_duration(elapsed)
-                    ),
-                }
-                printed_status_line = false;
             }
+            LidAction::WakeUnlockPrompt => {
+                thread::spawn(|| {
+                    let _ = platform::wake_unlock_prompt();
+                });
+            }
+            LidAction::None => {}
         }
 
         // 5. Full sensor check every 2 seconds
@@ -546,6 +561,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
     let mut tracker = LidTestTracker::new(cli.guard_config(None), &start_reading);
     let mut last_sensor_sample = Instant::now() - Duration::from_secs(2);
     let mut safety_abort: Option<StopReason> = None;
+    let mut wake_handle = None;
 
     loop {
         if stop_flag.load(Ordering::SeqCst) {
@@ -562,6 +578,11 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         tracker.record_heartbeat(wall_gap);
 
         if platform::read_lid_closed() == Some(false) {
+            if !cli.no_wake_prompt {
+                wake_handle = Some(thread::spawn(|| {
+                    let _ = platform::wake_unlock_prompt();
+                }));
+            }
             break;
         }
 
@@ -682,6 +703,10 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         println!("  Profile    : {prof} (restored -> {after_prof})");
     }
     println!("  Guards     : released.");
+
+    if let Some(handle) = wake_handle {
+        let _ = handle.join();
+    }
 
     if report.slept {
         ExitCode::FAILURE

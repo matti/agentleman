@@ -79,6 +79,13 @@ impl StopReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LidAction {
+    None,
+    LockScreen,
+    WakeUnlockPrompt,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GuardConfig {
     pub max_temp_c: Option<f32>,
@@ -86,6 +93,7 @@ pub struct GuardConfig {
     pub min_battery_pct: Option<u8>,
     pub max_duration: Option<Duration>,
     pub lock_on_lid: bool,
+    pub wake_prompt_on_open: bool,
     pub suspend_on_exit: bool,
 }
 
@@ -113,15 +121,21 @@ impl GuardState {
         }
     }
 
-    /// Processes a lid sensor reading and returns `true` if the screen should be
-    /// locked immediately (transition from open to closed with lock-on-lid enabled).
-    pub fn on_lid_reading(&mut self, lid_closed: Option<bool>) -> bool {
-        let should_lock =
-            self.config.lock_on_lid && self.last_lid_closed == Some(false) && lid_closed == Some(true);
+    /// Processes a lid sensor reading and returns the action to perform:
+    /// - `LockScreen` on open -> closed (when `lock_on_lid` is enabled)
+    /// - `WakeUnlockPrompt` on closed -> open (when `wake_prompt_on_open` is enabled)
+    pub fn on_lid_reading(&mut self, lid_closed: Option<bool>) -> LidAction {
+        let action = match (self.last_lid_closed, lid_closed) {
+            (Some(false), Some(true)) if self.config.lock_on_lid => LidAction::LockScreen,
+            (Some(true), Some(false)) if self.config.wake_prompt_on_open => {
+                LidAction::WakeUnlockPrompt
+            }
+            _ => LidAction::None,
+        };
         if lid_closed.is_some() {
             self.last_lid_closed = lid_closed;
         }
-        should_lock
+        action
     }
 
     /// Checks whether the configured `--for` duration limit has elapsed.
@@ -370,6 +384,7 @@ mod tests {
             min_battery_pct: Some(15),
             max_duration: None,
             lock_on_lid: true,
+            wake_prompt_on_open: true,
             suspend_on_exit: true,
         }
     }
@@ -384,23 +399,31 @@ mod tests {
     }
 
     #[test]
-    fn lid_open_to_closed_triggers_lock_once() {
+    fn lid_transitions_trigger_lock_on_close_and_wake_prompt_on_open() {
         let mut state = GuardState::new(default_config(), Some(false));
-        assert!(!state.on_lid_reading(Some(false)));
-        assert!(state.on_lid_reading(Some(true)));
+        assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
+        assert_eq!(state.on_lid_reading(Some(true)), LidAction::LockScreen);
         // Staying closed does not re-trigger lock
-        assert!(!state.on_lid_reading(Some(true)));
-        // Re-opening and closing triggers lock again
-        assert!(!state.on_lid_reading(Some(false)));
-        assert!(state.on_lid_reading(Some(true)));
+        assert_eq!(state.on_lid_reading(Some(true)), LidAction::None);
+        // Opening lid triggers wake unlock prompt
+        assert_eq!(
+            state.on_lid_reading(Some(false)),
+            LidAction::WakeUnlockPrompt
+        );
+        // Staying open does not re-trigger
+        assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
+        // Closing again triggers lock again
+        assert_eq!(state.on_lid_reading(Some(true)), LidAction::LockScreen);
     }
 
     #[test]
-    fn lid_lock_disabled_never_triggers() {
+    fn lid_lock_and_wake_prompt_can_be_disabled() {
         let mut cfg = default_config();
         cfg.lock_on_lid = false;
+        cfg.wake_prompt_on_open = false;
         let mut state = GuardState::new(cfg, Some(false));
-        assert!(!state.on_lid_reading(Some(true)));
+        assert_eq!(state.on_lid_reading(Some(true)), LidAction::None);
+        assert_eq!(state.on_lid_reading(Some(false)), LidAction::None);
     }
 
     #[test]

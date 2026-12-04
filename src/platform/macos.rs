@@ -141,6 +141,10 @@ pub fn lock_screen() -> Result<(), String> {
     }
 }
 
+pub fn wake_unlock_prompt() -> Result<(), String> {
+    Ok(())
+}
+
 pub fn suspend_system() -> Result<(), String> {
     let status = Command::new("pmset")
         .arg("sleepnow")

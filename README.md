@@ -10,7 +10,7 @@
 
 - **Linux (systemd / GNOME):**
   - Inhibits lid-switch suspend, sleep, and idle suspend (`systemd-logind` + `GNOME SessionManager`) without root privileges.
-  - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback).
+  - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback), and dismisses the GNOME lock-screen clock curtain when the lid reopens so the password and fingerprint prompt are immediately ready (via `/dev/uinput` when writable).
   - Holds the `power-saver` profile (`UPower.PowerProfiles.HoldProfile`) to reduce backpack heat and restores the previous profile on exit.
   - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while active without root (via `systemd-logind` `SetBrightness`) and restores it on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
   - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold (default `85 °C` for `15s`).
@@ -40,6 +40,7 @@ agentleman --help              # show all flags
 | `--for <DURATION>` | none | Automatic time limit (examples: `30m`, `2h`, `1h30m`) |
 | `--no-power-saver` | off | Do not hold the `power-saver` profile |
 | `--no-lock-on-lid` | off | Do not lock the screen automatically when the lid closes |
+| `--no-wake-prompt` | off | Do not wake the lock-screen password/fingerprint prompt when the lid opens |
 | `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
 | `--lid-led <MODE>` | `heartbeat` | ThinkPad lid logo dot LED mode: `heartbeat`, `blink`, `breathe`, or `off` |
 | `--status` | off | Print current sensor readings and exit |
