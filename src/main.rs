@@ -4,7 +4,7 @@ mod state;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, ExitCode};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -181,13 +181,13 @@ fn print_closed_session_block(
 
 struct NetProbeGuard {
     started: Instant,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     tracker: Arc<Mutex<NetTracker>>,
 }
 
 impl NetProbeGuard {
     fn start(host: String, interval: Duration) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let tracker = Arc::new(Mutex::new(NetTracker::default()));
         let stop_bg = Arc::clone(&stop);
         let tracker_bg = Arc::clone(&tracker);
@@ -196,15 +196,15 @@ impl NetProbeGuard {
             .name("net-probe".to_string())
             .spawn(move || {
                 // Brief initial delay after lid close so network/lid transition settles
-                if !sleep_probe(Duration::from_secs(1), &stop_bg) {
+                if wait_probe_stop(&stop_bg, Duration::from_secs(1)) {
                     return;
                 }
-                while !stop_bg.load(Ordering::Relaxed) {
+                loop {
                     let sample = platform::ping_once(&host);
                     if let Ok(mut t) = tracker_bg.lock() {
                         t.record(sample);
                     }
-                    if !sleep_probe(interval, &stop_bg) {
+                    if wait_probe_stop(&stop_bg, interval) {
                         break;
                     }
                 }
@@ -217,12 +217,19 @@ impl NetProbeGuard {
         }
     }
 
+    fn signal_stop(&self) {
+        if let Ok(mut flag) = self.stop.0.lock() {
+            *flag = true;
+            self.stop.1.notify_all();
+        }
+    }
+
     fn latest_short(&self) -> Option<String> {
         self.tracker.lock().ok()?.format_short()
     }
 
     fn finish(self) -> (Duration, NetTracker) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.signal_stop();
         let elapsed = self.started.elapsed();
         let snapshot = self
             .tracker
@@ -235,21 +242,22 @@ impl NetProbeGuard {
 
 impl Drop for NetProbeGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.signal_stop();
     }
 }
 
-fn sleep_probe(total: Duration, stop: &AtomicBool) -> bool {
-    let end = Instant::now() + total;
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= end {
-            return true;
-        }
-        let step = (end - now).min(Duration::from_millis(100));
-        thread::sleep(step);
+fn wait_probe_stop(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
+    let Ok(guard) = stop.0.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
     }
-    false
+    let (guard, _) = stop
+        .1
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -298,9 +306,21 @@ struct Cli {
     #[arg(long = "for", value_name = "DURATION")]
     duration: Option<String>,
 
-    /// Do not switch to the power-saver profile
+    /// Do not switch to the power-saver profile when the lid closes
     #[arg(long)]
     no_power_saver: bool,
+
+    /// Do not turn off idle Bluetooth (when no device is connected) on lid close
+    #[arg(long)]
+    no_bluetooth_off: bool,
+
+    /// Do not turn off the keyboard backlight on lid close
+    #[arg(long)]
+    no_kbd_off: bool,
+
+    /// Do not disable idle Wi-Fi on lid close when routed via WWAN or Ethernet
+    #[arg(long)]
+    no_wifi_off: bool,
 
     /// Do not lock the screen automatically when the lid closes
     #[arg(long)]
@@ -314,7 +334,7 @@ struct Cli {
     #[arg(long)]
     no_suspend: bool,
 
-    /// ThinkPad lid logo dot LED mode while active (ignored if hardware is absent)
+    /// ThinkPad lid logo dot LED mode while closed (ignored if hardware is absent)
     #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
 
@@ -323,7 +343,7 @@ struct Cli {
     ping_host: String,
 
     /// Seconds between closed-lid network pings (0 = disabled)
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 30)]
     ping_interval: u64,
 
     /// Print current sensor readings and exit
@@ -344,6 +364,16 @@ struct Cli {
 }
 
 impl Cli {
+    fn wake_config(&self) -> WakeConfig {
+        WakeConfig {
+            power_saver: !self.no_power_saver,
+            lid_led: self.lid_led.into(),
+            bluetooth_off_if_idle: !self.no_bluetooth_off,
+            kbd_backlight_off: !self.no_kbd_off,
+            wifi_off_if_idle: !self.no_wifi_off,
+        }
+    }
+
     fn guard_config(&self, max_duration: Option<Duration>) -> GuardConfig {
         GuardConfig {
             max_temp_c: if self.max_temp > 0.0 {
@@ -407,10 +437,7 @@ fn main() -> ExitCode {
         "agentleman keeping laptop awake with lid closed".to_string()
     };
 
-    let wake_cfg = WakeConfig {
-        power_saver: !cli.no_power_saver,
-        lid_led: cli.lid_led.into(),
-    };
+    let wake_cfg = cli.wake_config();
 
     let (mut guard, mut protection) = match WakeGuard::acquire(wake_cfg, &why) {
         Ok(res) => res,
@@ -497,6 +524,15 @@ fn main() -> ExitCode {
         }
         if !cli.no_power_saver {
             on_close.push("power-saver".to_string());
+        }
+        if !cli.no_bluetooth_off {
+            on_close.push("bt-off (idle)".to_string());
+        }
+        if !cli.no_kbd_off {
+            on_close.push("kbd-off".to_string());
+        }
+        if !cli.no_wifi_off {
+            on_close.push("wifi-off (idle)".to_string());
         }
         let led_mode = LidLedMode::from(cli.lid_led);
         if led_mode != LidLedMode::Off {
@@ -647,9 +683,19 @@ fn main() -> ExitCode {
             LidAction::None => {}
         }
 
-        // 5. Full sensor check every 2 seconds
-        if last_sensor_check.elapsed() >= Duration::from_secs(2) {
-            let reading = platform::read_sensors();
+        // 5. Sensor check: every 5s when closed (skipping redundant D-Bus profile query),
+        //    every 2s when open for responsive live display
+        let lid_closed = state.is_closed_lid_engaged();
+        let sensor_interval = if lid_closed {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(2)
+        };
+        if last_sensor_check.elapsed() >= sensor_interval {
+            let mut reading = platform::read_sensors_ex(!lid_closed);
+            if lid_closed && reading.power_profile.is_none() && !cli.no_power_saver {
+                reading.power_profile = Some("power-saver".to_string());
+            }
             last_sensor_check = Instant::now();
 
             if let Some(ref mut sess) = active_session {
@@ -678,7 +724,11 @@ fn main() -> ExitCode {
             }
         }
 
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(if lid_closed {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
+        });
     };
 
     if show_live && printed_status_line {
@@ -858,10 +908,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         });
     }
 
-    let wake_cfg = WakeConfig {
-        power_saver: !cli.no_power_saver,
-        lid_led: cli.lid_led.into(),
-    };
+    let wake_cfg = cli.wake_config();
 
     let (mut guard, protection) =
         match WakeGuard::acquire(wake_cfg, "agentleman --test: lid-close test") {

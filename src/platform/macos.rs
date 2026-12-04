@@ -70,6 +70,10 @@ impl Drop for WakeGuard {
 }
 
 pub fn read_sensors() -> SensorReading {
+    read_sensors_ex(true)
+}
+
+pub fn read_sensors_ex(_include_dbus_profile: bool) -> SensorReading {
     let (battery_pct, battery_status) = read_battery_macos();
     let lid_closed = read_lid_closed();
 

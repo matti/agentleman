@@ -5,18 +5,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zbus::blocking::Connection;
-use zbus::zvariant::{OwnedFd, OwnedValue, Value};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
 use crate::state::{
-    NetSample, PwmStep, compute_blink_on, compute_breathe_step, compute_heartbeat_on,
+    NetSample, PwmStep, compute_breathe_step, next_blink_state, next_heartbeat_state,
     parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
+    should_disable_bluetooth, should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
@@ -35,7 +35,7 @@ enum LidLedGuard {
         initial_on: bool,
     },
     Thread {
-        stop: Arc<AtomicBool>,
+        stop: Arc<(Mutex<bool>, Condvar)>,
         handle: Option<JoinHandle<()>>,
     },
 }
@@ -48,7 +48,10 @@ impl LidLedGuard {
                 let _ = fs::write(IBM_LED_PROC, cmd);
             }
             LidLedGuard::Thread { stop, handle } => {
-                stop.store(true, Ordering::SeqCst);
+                if let Ok(mut flag) = stop.0.lock() {
+                    *flag = true;
+                    stop.1.notify_all();
+                }
                 if let Some(h) = handle.take() {
                     let _ = h.join();
                 }
@@ -66,6 +69,9 @@ pub struct WakeGuard {
     gnome_inhibit_cookie: Option<u32>,
     power_profile_hold: Option<PowerProfileHold>,
     lid_led_guard: Option<LidLedGuard>,
+    disabled_bt_adapters: Vec<String>,
+    saved_kbd_backlight: Option<i32>,
+    disabled_wifi: bool,
     closed_lid_engaged: bool,
     released: bool,
 }
@@ -128,6 +134,9 @@ impl WakeGuard {
             gnome_inhibit_cookie: gnome_cookie,
             power_profile_hold: None,
             lid_led_guard: None,
+            disabled_bt_adapters: Vec::new(),
+            saved_kbd_backlight: None,
+            disabled_wifi: false,
             closed_lid_engaged: false,
             released: false,
         };
@@ -135,8 +144,8 @@ impl WakeGuard {
         Ok((guard, ActiveProtection { summary, warnings }))
     }
 
-    /// Engages closed-lid protections (power-saver profile hold and ThinkPad lid LED pulse).
-    /// Idempotent if already engaged.
+    /// Engages closed-lid protections (power-saver, idle Bluetooth off, keyboard backlight off,
+    /// idle Wi-Fi off when on WWAN/Ethernet, and ThinkPad lid LED pulse). Idempotent.
     pub fn engage_closed_lid(&mut self) -> ActiveProtection {
         let mut summary = Vec::new();
         let mut warnings = Vec::new();
@@ -145,8 +154,8 @@ impl WakeGuard {
         }
         self.closed_lid_engaged = true;
 
-        if self.cfg.power_saver {
-            if let Some(ref conn) = self.system_conn {
+        if let Some(ref conn) = self.system_conn {
+            if self.cfg.power_saver {
                 match hold_power_saver(conn, &self.why) {
                     Ok(hold) => {
                         self.power_profile_hold = Some(hold);
@@ -155,6 +164,28 @@ impl WakeGuard {
                     Err(e) => {
                         warnings.push(format!("Could not enable power-saver profile: {e}"));
                     }
+                }
+            }
+
+            if self.cfg.bluetooth_off_if_idle {
+                let adapters = disable_idle_bluetooth(conn);
+                if !adapters.is_empty() {
+                    self.disabled_bt_adapters = adapters;
+                    summary.push("bluetooth off".to_string());
+                }
+            }
+
+            if self.cfg.kbd_backlight_off {
+                if let Some(prev) = disable_kbd_backlight(conn) {
+                    self.saved_kbd_backlight = Some(prev);
+                    summary.push("kbd-backlight off".to_string());
+                }
+            }
+
+            if self.cfg.wifi_off_if_idle {
+                if disable_idle_wifi(conn) {
+                    self.disabled_wifi = true;
+                    summary.push("idle wifi off".to_string());
                 }
             }
         }
@@ -177,8 +208,8 @@ impl WakeGuard {
         ActiveProtection { summary, warnings }
     }
 
-    /// Disengages closed-lid protections (restores previous power profile and lid LED).
-    /// Idempotent if not currently engaged.
+    /// Disengages closed-lid protections (restores power profile, Bluetooth, keyboard backlight,
+    /// Wi-Fi, and lid LED). Idempotent if not currently engaged.
     pub fn disengage_closed_lid(&mut self) {
         if !self.closed_lid_engaged {
             return;
@@ -189,16 +220,30 @@ impl WakeGuard {
             led.stop();
         }
 
-        if let (Some(conn), Some(hold)) =
-            (self.system_conn.as_ref(), self.power_profile_hold.take())
-        {
-            let _ = conn.call_method(
-                Some(hold.dest),
-                hold.path,
-                Some(hold.iface),
-                "ReleaseProfile",
-                &(hold.cookie,),
-            );
+        if let Some(conn) = self.system_conn.as_ref() {
+            if let Some(hold) = self.power_profile_hold.take() {
+                let _ = conn.call_method(
+                    Some(hold.dest),
+                    hold.path,
+                    Some(hold.iface),
+                    "ReleaseProfile",
+                    &(hold.cookie,),
+                );
+            }
+
+            if !self.disabled_bt_adapters.is_empty() {
+                let adapters = std::mem::take(&mut self.disabled_bt_adapters);
+                restore_bluetooth(conn, &adapters);
+            }
+
+            if let Some(prev) = self.saved_kbd_backlight.take() {
+                restore_kbd_backlight(conn, prev);
+            }
+
+            if self.disabled_wifi {
+                self.disabled_wifi = false;
+                restore_wifi(conn);
+            }
         }
     }
 
@@ -282,6 +327,224 @@ fn hold_power_saver(conn: &Connection, reason: &str) -> Result<PowerProfileHold,
     Err(last_err)
 }
 
+type BluezManagedObjects =
+    HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+/// Powers off BlueZ adapters if and only if no Bluetooth device is currently connected.
+/// Returns the object paths of adapters that were powered off so they can be restored on lid open.
+fn disable_idle_bluetooth(conn: &Connection) -> Vec<String> {
+    let Ok(reply) = conn.call_method(
+        Some("org.bluez"),
+        "/",
+        Some("org.freedesktop.DBus.ObjectManager"),
+        "GetManagedObjects",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(objects) = reply.body().deserialize::<BluezManagedObjects>() else {
+        return Vec::new();
+    };
+
+    let mut powered_adapters = Vec::new();
+    let mut any_connected = false;
+
+    for (path, ifaces) in &objects {
+        if let Some(props) = ifaces.get("org.bluez.Adapter1") {
+            let powered = props
+                .get("Powered")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            if powered {
+                powered_adapters.push(path.as_str().to_string());
+            }
+        }
+        if let Some(props) = ifaces.get("org.bluez.Device1") {
+            let connected = props
+                .get("Connected")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            if connected {
+                any_connected = true;
+            }
+        }
+    }
+
+    if !should_disable_bluetooth(!powered_adapters.is_empty(), any_connected) {
+        return Vec::new();
+    }
+
+    let mut disabled = Vec::new();
+    for path in powered_adapters {
+        if conn
+            .call_method(
+                Some("org.bluez"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.bluez.Adapter1", "Powered", Value::Bool(false)),
+            )
+            .is_ok()
+        {
+            disabled.push(path);
+        }
+    }
+    disabled
+}
+
+fn restore_bluetooth(conn: &Connection, adapters: &[String]) {
+    for path in adapters {
+        let _ = conn.call_method(
+            Some("org.bluez"),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &("org.bluez.Adapter1", "Powered", Value::Bool(true)),
+        );
+    }
+}
+
+/// Turns off keyboard backlight via UPower D-Bus if currently lit, returning its previous level.
+fn disable_kbd_backlight(conn: &Connection) -> Option<i32> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.UPower"),
+            "/org/freedesktop/UPower/KbdBacklight",
+            Some("org.freedesktop.UPower.KbdBacklight"),
+            "GetBrightness",
+            &(),
+        )
+        .ok()?;
+    let current: i32 = reply.body().deserialize().ok()?;
+    if current <= 0 {
+        return None;
+    }
+    conn.call_method(
+        Some("org.freedesktop.UPower"),
+        "/org/freedesktop/UPower/KbdBacklight",
+        Some("org.freedesktop.UPower.KbdBacklight"),
+        "SetBrightness",
+        &(0i32,),
+    )
+    .ok()?;
+    Some(current)
+}
+
+fn restore_kbd_backlight(conn: &Connection, level: i32) {
+    let _ = conn.call_method(
+        Some("org.freedesktop.UPower"),
+        "/org/freedesktop/UPower/KbdBacklight",
+        Some("org.freedesktop.UPower.KbdBacklight"),
+        "SetBrightness",
+        &(level,),
+    );
+}
+
+/// Disables NetworkManager Wi-Fi radio if enabled, disconnected, and traffic already uses a
+/// non-Wi-Fi default route (e.g. WWAN or Ethernet), preventing idle SSID scan power drain.
+fn disable_idle_wifi(conn: &Connection) -> bool {
+    let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        "/org/freedesktop/NetworkManager",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.NetworkManager", "WirelessEnabled"),
+    ) else {
+        return false;
+    };
+    let wireless_enabled = reply
+        .body()
+        .deserialize::<OwnedValue>()
+        .ok()
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+
+    if !wireless_enabled {
+        return false;
+    }
+
+    let mut any_wifi_connected = false;
+    if let Ok(devs_reply) = conn.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        "/org/freedesktop/NetworkManager",
+        Some("org.freedesktop.NetworkManager"),
+        "GetDevices",
+        &(),
+    ) {
+        if let Ok(devs) = devs_reply.body().deserialize::<Vec<OwnedObjectPath>>() {
+            for dev in devs {
+                let dtype = conn
+                    .call_method(
+                        Some("org.freedesktop.NetworkManager"),
+                        dev.as_str(),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("org.freedesktop.NetworkManager.Device", "DeviceType"),
+                    )
+                    .ok()
+                    .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
+                    .and_then(|v| u32::try_from(v).ok());
+                // NM_DEVICE_TYPE_WIFI = 2
+                if dtype != Some(2) {
+                    continue;
+                }
+                let state = conn
+                    .call_method(
+                        Some("org.freedesktop.NetworkManager"),
+                        dev.as_str(),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("org.freedesktop.NetworkManager.Device", "State"),
+                    )
+                    .ok()
+                    .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
+                    .and_then(|v| u32::try_from(v).ok());
+                // NM_DEVICE_STATE_ACTIVATED = 100
+                if state == Some(100) {
+                    any_wifi_connected = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let default_iface = read_default_net_iface();
+    if !should_disable_idle_wifi(
+        wireless_enabled,
+        any_wifi_connected,
+        default_iface.as_deref(),
+    ) {
+        return false;
+    }
+
+    conn.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        "/org/freedesktop/NetworkManager",
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &(
+            "org.freedesktop.NetworkManager",
+            "WirelessEnabled",
+            Value::Bool(false),
+        ),
+    )
+    .is_ok()
+}
+
+fn restore_wifi(conn: &Connection) {
+    let _ = conn.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        "/org/freedesktop/NetworkManager",
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &(
+            "org.freedesktop.NetworkManager",
+            "WirelessEnabled",
+            Value::Bool(true),
+        ),
+    );
+}
+
 enum LedWriter {
     Sysfs(File),
     Logind(Connection),
@@ -358,7 +621,7 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String
         }
     };
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_bg = Arc::clone(&stop);
 
     let handle = thread::Builder::new()
@@ -384,12 +647,30 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String
     ))
 }
 
+fn is_stopped(stop: &(Mutex<bool>, Condvar)) -> bool {
+    stop.0.lock().map(|g| *g).unwrap_or(true)
+}
+
+fn wait_stop(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
+    let Ok(guard) = stop.0.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
+    }
+    let (guard, _) = stop
+        .1
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
 fn run_lid_led_loop(
     writer: LedWriter,
     mode: LidLedMode,
     max_brightness: u32,
     initial_brightness: u32,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
 ) {
     let started = Instant::now();
     let mut current_on: Option<bool> = None;
@@ -409,32 +690,39 @@ fn run_lid_led_loop(
 
     match mode {
         LidLedMode::Heartbeat => {
-            while !stop.load(Ordering::Relaxed) {
-                let on = compute_heartbeat_on(started.elapsed());
+            while !is_stopped(&stop) {
+                let (on, wait_dur) = next_heartbeat_state(started.elapsed());
                 if !set_state(on, &mut current_on) {
-                    sleep_interruptible(Duration::from_millis(500), &stop);
+                    if wait_stop(&stop, Duration::from_millis(500)) {
+                        break;
+                    }
                     continue;
                 }
-                sleep_interruptible(Duration::from_millis(30), &stop);
+                if wait_stop(&stop, wait_dur) {
+                    break;
+                }
             }
         }
         LidLedMode::Blink => {
             let cycle = Duration::from_millis(2000);
-            while !stop.load(Ordering::Relaxed) {
-                let on = compute_blink_on(started.elapsed(), cycle);
+            while !is_stopped(&stop) {
+                let (on, wait_dur) = next_blink_state(started.elapsed(), cycle);
                 if !set_state(on, &mut current_on) {
-                    sleep_interruptible(Duration::from_millis(500), &stop);
+                    if wait_stop(&stop, Duration::from_millis(500)) {
+                        break;
+                    }
                     continue;
                 }
-                sleep_interruptible(Duration::from_millis(50), &stop);
+                if wait_stop(&stop, wait_dur) {
+                    break;
+                }
             }
         }
         LidLedMode::Breathe => {
             // Measure actual direct sysfs write speed to pick a flicker-free PWM period
             let cal_start = Instant::now();
             let mut toggles: u32 = 0;
-            while cal_start.elapsed() < Duration::from_millis(250) && !stop.load(Ordering::Relaxed)
-            {
+            while cal_start.elapsed() < Duration::from_millis(250) && !is_stopped(&stop) {
                 let _ = writer.set(if (toggles & 1) == 0 { max_brightness } else { 0 });
                 toggles += 1;
             }
@@ -443,34 +731,46 @@ fn run_lid_led_loop(
             let min_pulse = (per_toggle * 2).max(Duration::from_micros(500));
             let breath_period = Duration::from_millis(2400);
 
-            while !stop.load(Ordering::Relaxed) {
+            while !is_stopped(&stop) {
                 match compute_breathe_step(started.elapsed(), breath_period, pwm_period, min_pulse)
                 {
                     PwmStep::HoldOff(d) => {
                         if !set_state(false, &mut current_on) {
-                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            if wait_stop(&stop, Duration::from_millis(500)) {
+                                break;
+                            }
                             continue;
                         }
-                        thread::sleep(d);
+                        if wait_stop(&stop, d) {
+                            break;
+                        }
                     }
                     PwmStep::HoldOn(d) => {
                         if !set_state(true, &mut current_on) {
-                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            if wait_stop(&stop, Duration::from_millis(500)) {
+                                break;
+                            }
                             continue;
                         }
-                        thread::sleep(d);
+                        if wait_stop(&stop, d) {
+                            break;
+                        }
                     }
                     PwmStep::Pulse { on, off } => {
                         if !set_state(true, &mut current_on) {
-                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            if wait_stop(&stop, Duration::from_millis(500)) {
+                                break;
+                            }
                             continue;
                         }
                         thread::sleep(on);
-                        if stop.load(Ordering::Relaxed) {
+                        if is_stopped(&stop) {
                             break;
                         }
                         if !set_state(false, &mut current_on) {
-                            sleep_interruptible(Duration::from_millis(500), &stop);
+                            if wait_stop(&stop, Duration::from_millis(500)) {
+                                break;
+                            }
                             continue;
                         }
                         thread::sleep(off);
@@ -483,18 +783,6 @@ fn run_lid_led_loop(
 
     // Restore original LED brightness before returning
     let _ = writer.set(initial_brightness);
-}
-
-fn sleep_interruptible(total: Duration, stop: &AtomicBool) {
-    let end = Instant::now() + total;
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= end {
-            break;
-        }
-        let step = (end - now).min(Duration::from_millis(40));
-        thread::sleep(step);
-    }
 }
 
 fn read_lid_led_on() -> Option<bool> {
@@ -553,11 +841,21 @@ pub fn ping_once(host: &str) -> NetSample {
 }
 
 pub fn read_sensors() -> SensorReading {
+    read_sensors_ex(true)
+}
+
+/// Reads sysfs/proc sensors, optionally skipping D-Bus power-profile lookup to avoid
+/// opening a D-Bus connection every tick while the lid is closed.
+pub fn read_sensors_ex(include_dbus_profile: bool) -> SensorReading {
     let (temp_c, temp_source) = read_temperature();
     let (battery_pct, battery_status, power_watts) = read_battery();
     let lid_closed = read_lid_closed();
     let (display_on, display_detail) = read_internal_display();
-    let power_profile = read_power_profile();
+    let power_profile = if include_dbus_profile {
+        read_power_profile()
+    } else {
+        None
+    };
     let lid_led_on = read_lid_led_on();
     let net_iface = read_default_net_iface();
 

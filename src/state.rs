@@ -40,23 +40,58 @@ pub fn compute_breathe_step(
     }
 }
 
-/// Computes whether a simple blinking LED should be on at `elapsed` within `cycle`.
-pub fn compute_blink_on(elapsed: Duration, cycle: Duration) -> bool {
-    let cycle_ms = cycle.as_millis();
-    if cycle_ms == 0 {
-        return false;
+/// Computes whether a simple blinking LED should be on at `elapsed` within `cycle`,
+/// plus the exact remaining duration until the next state edge (eliminates polling wakeups).
+pub fn next_blink_state(elapsed: Duration, cycle: Duration) -> (bool, Duration) {
+    let half_ms = (cycle.as_millis() / 2).max(1);
+    let cycle_ms = half_ms * 2;
+    let pos = elapsed.as_millis() % cycle_ms;
+    if pos < half_ms {
+        (true, Duration::from_millis((half_ms - pos) as u64))
+    } else {
+        (false, Duration::from_millis((cycle_ms - pos) as u64))
     }
-    (elapsed.as_millis() % cycle_ms) < (cycle_ms / 2)
 }
 
-/// Computes a calm double-pulse heartbeat pattern (lub-dub ... pause) over a 2.0s cycle:
+/// Computes a calm double-pulse heartbeat pattern (lub-dub ... pause) over a 2.0s cycle,
+/// plus the exact remaining duration until the next edge so the thread sleeps cleanly:
 ///   0..160ms   : ON  (lub)
 ///   160..320ms : OFF
 ///   320..480ms : ON  (dub)
 ///   480..2000ms: OFF (pause)
-pub fn compute_heartbeat_on(elapsed: Duration) -> bool {
-    let ms = elapsed.as_millis() % 2000;
-    ms < 160 || (320..480).contains(&ms)
+pub fn next_heartbeat_state(elapsed: Duration) -> (bool, Duration) {
+    let ms = (elapsed.as_millis() % 2000) as u64;
+    if ms < 160 {
+        (true, Duration::from_millis(160 - ms))
+    } else if ms < 320 {
+        (false, Duration::from_millis(320 - ms))
+    } else if ms < 480 {
+        (true, Duration::from_millis(480 - ms))
+    } else {
+        (false, Duration::from_millis(2000 - ms))
+    }
+}
+
+/// Pure decision helper: should we turn off Bluetooth while the lid is closed?
+pub fn should_disable_bluetooth(any_adapter_powered: bool, any_device_connected: bool) -> bool {
+    any_adapter_powered && !any_device_connected
+}
+
+/// Pure decision helper: should we turn off Wi-Fi while the lid is closed?
+/// Only turns off Wi-Fi if radio is enabled, no Wi-Fi device is connected,
+/// and traffic is already routed over another interface (e.g. WWAN or Ethernet).
+pub fn should_disable_idle_wifi(
+    wireless_enabled: bool,
+    any_wifi_connected: bool,
+    default_iface: Option<&str>,
+) -> bool {
+    if !wireless_enabled || any_wifi_connected {
+        return false;
+    }
+    match default_iface {
+        Some(iface) => !iface.starts_with("wl"),
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -930,24 +965,66 @@ mod tests {
     #[test]
     fn blink_phase_toggles_cleanly() {
         let cycle = Duration::from_millis(2000);
-        assert!(compute_blink_on(Duration::from_millis(0), cycle));
-        assert!(compute_blink_on(Duration::from_millis(999), cycle));
-        assert!(!compute_blink_on(Duration::from_millis(1000), cycle));
-        assert!(!compute_blink_on(Duration::from_millis(1999), cycle));
-        assert!(compute_blink_on(Duration::from_millis(2000), cycle));
+        assert_eq!(
+            next_blink_state(Duration::from_millis(0), cycle),
+            (true, Duration::from_millis(1000))
+        );
+        assert_eq!(
+            next_blink_state(Duration::from_millis(999), cycle),
+            (true, Duration::from_millis(1))
+        );
+        assert_eq!(
+            next_blink_state(Duration::from_millis(1000), cycle),
+            (false, Duration::from_millis(1000))
+        );
+        assert_eq!(
+            next_blink_state(Duration::from_millis(1999), cycle),
+            (false, Duration::from_millis(1))
+        );
+        assert_eq!(
+            next_blink_state(Duration::from_millis(2000), cycle),
+            (true, Duration::from_millis(1000))
+        );
     }
 
     #[test]
     fn heartbeat_pattern_produces_double_pulse_and_pause() {
-        assert!(compute_heartbeat_on(Duration::from_millis(0)));
-        assert!(compute_heartbeat_on(Duration::from_millis(159)));
-        assert!(!compute_heartbeat_on(Duration::from_millis(160)));
-        assert!(!compute_heartbeat_on(Duration::from_millis(319)));
-        assert!(compute_heartbeat_on(Duration::from_millis(320)));
-        assert!(compute_heartbeat_on(Duration::from_millis(479)));
-        assert!(!compute_heartbeat_on(Duration::from_millis(480)));
-        assert!(!compute_heartbeat_on(Duration::from_millis(1999)));
-        assert!(compute_heartbeat_on(Duration::from_millis(2000)));
+        assert_eq!(
+            next_heartbeat_state(Duration::from_millis(0)),
+            (true, Duration::from_millis(160))
+        );
+        assert_eq!(
+            next_heartbeat_state(Duration::from_millis(160)),
+            (false, Duration::from_millis(160))
+        );
+        assert_eq!(
+            next_heartbeat_state(Duration::from_millis(320)),
+            (true, Duration::from_millis(160))
+        );
+        assert_eq!(
+            next_heartbeat_state(Duration::from_millis(480)),
+            (false, Duration::from_millis(1520))
+        );
+        assert_eq!(
+            next_heartbeat_state(Duration::from_millis(2000)),
+            (true, Duration::from_millis(160))
+        );
+    }
+
+    #[test]
+    fn bluetooth_and_idle_wifi_power_saving_policies() {
+        // Bluetooth: disable only if powered and nothing connected
+        assert!(should_disable_bluetooth(true, false));
+        assert!(!should_disable_bluetooth(true, true));
+        assert!(!should_disable_bluetooth(false, false));
+
+        // Idle Wi-Fi: disable only if enabled, disconnected, and default route is non-Wi-Fi (e.g. wwan0)
+        assert!(should_disable_idle_wifi(true, false, Some("wwan0")));
+        assert!(should_disable_idle_wifi(true, false, Some("enp0s31f6")));
+        assert!(!should_disable_idle_wifi(true, true, Some("wlp0s20f3")));
+        assert!(!should_disable_idle_wifi(true, false, Some("wlp0s20f3")));
+        assert!(!should_disable_idle_wifi(true, false, None));
+        assert!(!should_disable_idle_wifi(false, false, Some("wwan0")));
     }
 
     #[test]

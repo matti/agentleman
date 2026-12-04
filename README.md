@@ -14,8 +14,9 @@ While the lid is **open**, `agentleman` stays quietly armed (only holding sleep/
   - Inhibits lid-switch suspend, sleep, and idle suspend (`systemd-logind` + `GNOME SessionManager`) without root privileges.
   - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback), and dismisses the GNOME lock-screen clock curtain when the lid reopens so the password and fingerprint prompt are immediately ready (via `/dev/uinput` when writable).
   - Holds the `power-saver` profile (`UPower.PowerProfiles.HoldProfile`) while the lid is closed to reduce backpack heat, and restores the previous profile immediately when the lid opens or on exit.
+  - **Closed-lid radio & peripheral power saving:** automatically powers off Bluetooth (only when no device is connected, so headphones stay connected), turns off the keyboard backlight (`UPower.KbdBacklight`), and disables idle Wi-Fi scanning when traffic is already routed over WWAN or Ethernet (`NetworkManager`), restoring every setting when the lid reopens.
   - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while the lid is closed without root (via `systemd-logind` `SetBrightness`) and restores it when the lid opens or on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
-  - **Closed-lid network instrumentation:** pings a target host (default `1.1.1.1` every `15s`) while the lid is closed, tracks RTT (min/avg/max), packet loss, longest outage streak, and outgoing interface handoffs (e.g. `wlp0s20f3 -> wwan0`), and prints a summary as soon as the lid reopens.
+  - **Closed-lid network instrumentation:** pings a target host (default `1.1.1.1` every `30s`) while the lid is closed, tracks RTT (min/avg/max), packet loss, longest outage streak, and outgoing interface handoffs (e.g. `wlp0s20f3 -> wwan0`), and prints a clean divider-separated summary with battery/watts/peak-temp stats when the lid reopens.
   - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold while the lid is closed (default `85 °C` for `15s`).
   - **Battery guard:** releases inhibitors and suspends if the battery discharges to or below the threshold while the lid is closed (default `15%`).
   - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, the laptop suspends automatically.
@@ -42,12 +43,15 @@ agentleman --help              # show all flags
 | `--min-battery <PCT>` | `15` | Minimum battery percentage while discharging before suspending (`0` disables) |
 | `--for <DURATION>` | none | Automatic time limit (examples: `30m`, `2h`, `1h30m`) |
 | `--no-power-saver` | off | Do not hold the `power-saver` profile |
+| `--no-bluetooth-off` | off | Do not turn off idle Bluetooth adapters when the lid closes |
+| `--no-kbd-off` | off | Do not turn off the keyboard backlight when the lid closes |
+| `--no-wifi-off` | off | Do not disable idle Wi-Fi when the lid closes on WWAN/Ethernet |
 | `--no-lock-on-lid` | off | Do not lock the screen automatically when the lid closes |
 | `--no-wake-prompt` | off | Do not wake the lock-screen password/fingerprint prompt when the lid opens |
 | `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
 | `--lid-led <MODE>` | `heartbeat` | ThinkPad lid logo dot LED mode: `heartbeat`, `blink`, `breathe`, or `off` |
 | `--ping-host <HOST>` | `1.1.1.1` | Host to ping while the lid is closed to measure network connectivity |
-| `--ping-interval <SEC>` | `15` | Seconds between closed-lid pings (`0` disables) |
+| `--ping-interval <SEC>` | `30` | Seconds between closed-lid pings (`0` disables) |
 | `--status` | off | Print current sensor readings and exit |
 | `--test` | off | Run interactive lid-close verification test |
 | `-q, --quiet` | off | Suppress live status bar |
