@@ -19,7 +19,8 @@ use crate::state::{
     compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm, next_blink_state,
     next_heartbeat_state, normalize_acpi_ec_path, parse_ip_route_dev, parse_ping_rtt_ms,
     parse_proc_net_route_default, parse_unmuted_sink_inputs, parse_wpctl_volume,
-    select_side_led_color, should_disable_bluetooth, should_disable_idle_wifi,
+    resolve_side_led_color, select_side_led_color, should_disable_bluetooth,
+    should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
@@ -75,7 +76,8 @@ enum SideLedBackend {
 
 struct SideLedWriter {
     backend: SideLedBackend,
-    lit_color: SideLedColor,
+    lit_white: bool,
+    lit_orange: bool,
 }
 
 impl SideLedWriter {
@@ -87,7 +89,8 @@ impl SideLedWriter {
             let ec_path = discover_ec_path().unwrap_or_else(|| DEFAULT_EC_PATH.to_string());
             return Some(Self {
                 backend: SideLedBackend::AcpiCall { ec_path },
-                lit_color: SideLedColor::Off,
+                lit_white: false,
+                lit_orange: false,
             });
         }
         // Fallback: passwordless sudo for blinkpad if configured by user
@@ -102,36 +105,32 @@ impl SideLedWriter {
         if ok {
             return Some(Self {
                 backend: SideLedBackend::SudoBlinkpad,
-                lit_color: SideLedColor::Off,
+                lit_white: false,
+                lit_orange: false,
             });
         }
         None
     }
 
     fn set(&mut self, color: SideLedColor, on: bool) {
-        let target = if on { color } else { SideLedColor::Off };
-        if self.lit_color == target {
-            return;
+        let want_white = on && matches!(color, SideLedColor::White | SideLedColor::Amber);
+        let want_orange = on && matches!(color, SideLedColor::Orange | SideLedColor::Amber);
+
+        if self.lit_orange != want_orange {
+            self.write_channel(SideLedColor::Orange, want_orange);
+            self.lit_orange = want_orange;
         }
-        // Turn off previously lit channel if switching colors or turning off
-        match self.lit_color {
-            SideLedColor::White => self.write_channel(SideLedColor::White, false),
-            SideLedColor::Orange => self.write_channel(SideLedColor::Orange, false),
-            SideLedColor::Off => {}
+        if self.lit_white != want_white {
+            self.write_channel(SideLedColor::White, want_white);
+            self.lit_white = want_white;
         }
-        // Turn on target channel if requested
-        match target {
-            SideLedColor::White => self.write_channel(SideLedColor::White, true),
-            SideLedColor::Orange => self.write_channel(SideLedColor::Orange, true),
-            SideLedColor::Off => {}
-        }
-        self.lit_color = target;
     }
 
     fn off_all(&mut self) {
         self.write_channel(SideLedColor::Orange, false);
         self.write_channel(SideLedColor::White, false);
-        self.lit_color = SideLedColor::Off;
+        self.lit_orange = false;
+        self.lit_white = false;
     }
 
     fn write_channel(&self, color: SideLedColor, on: bool) {
@@ -140,7 +139,7 @@ impl SideLedWriter {
                 let idx = match color {
                     SideLedColor::Orange => SIDE_ORANGE_EC_IDX,
                     SideLedColor::White => SIDE_WHITE_EC_IDX,
-                    SideLedColor::Off => return,
+                    _ => return,
                 };
                 let byte = if on { EC_LED_ON } else { EC_LED_OFF };
                 let _ = fs::write(ACPI_CALL_PATH, format_acpi_led_cmd(ec_path, idx, byte));
@@ -149,7 +148,7 @@ impl SideLedWriter {
                 let name = match color {
                     SideLedColor::Orange => "side-orange",
                     SideLedColor::White => "side-white",
-                    SideLedColor::Off => return,
+                    _ => return,
                 };
                 let verb = if on { "on" } else { "off" };
                 run_sudo_blinkpad(&[verb, name]);
@@ -879,6 +878,7 @@ fn run_synced_led_loop(
     let mut current_lid_on: Option<bool> = None;
 
     let set_both = |on: bool,
+                    cycle_idx: u64,
                     lid_on_cache: &mut Option<bool>,
                     side: &mut Option<SideLedWriter>|
      -> bool {
@@ -894,8 +894,9 @@ fn run_synced_led_loop(
             }
         }
         if let Some(sw) = side.as_mut() {
-            let color = SideLedColor::from_u8(side_color.load(Ordering::Relaxed));
-            sw.set(color, on);
+            let base = SideLedColor::from_u8(side_color.load(Ordering::Relaxed));
+            let resolved = resolve_side_led_color(base, cycle_idx);
+            sw.set(resolved, on);
         }
         lid_ok
     };
@@ -903,8 +904,10 @@ fn run_synced_led_loop(
     match mode {
         LidLedMode::Heartbeat => {
             while !is_stopped(&stop) {
-                let (on, wait_dur) = next_heartbeat_state(started.elapsed());
-                if !set_both(on, &mut current_lid_on, &mut side_writer) {
+                let elapsed = started.elapsed();
+                let cycle_idx = (elapsed.as_millis() / 2000) as u64;
+                let (on, wait_dur) = next_heartbeat_state(elapsed);
+                if !set_both(on, cycle_idx, &mut current_lid_on, &mut side_writer) {
                     if wait_stop(&stop, Duration::from_millis(500)) {
                         break;
                     }
@@ -918,8 +921,10 @@ fn run_synced_led_loop(
         LidLedMode::Blink => {
             let cycle = Duration::from_millis(2000);
             while !is_stopped(&stop) {
-                let (on, wait_dur) = next_blink_state(started.elapsed(), cycle);
-                if !set_both(on, &mut current_lid_on, &mut side_writer) {
+                let elapsed = started.elapsed();
+                let cycle_idx = (elapsed.as_millis() / 2000) as u64;
+                let (on, wait_dur) = next_blink_state(elapsed, cycle);
+                if !set_both(on, cycle_idx, &mut current_lid_on, &mut side_writer) {
                     if wait_stop(&stop, Duration::from_millis(500)) {
                         break;
                     }
@@ -946,10 +951,11 @@ fn run_synced_led_loop(
             let breath_period = Duration::from_millis(2400);
 
             while !is_stopped(&stop) {
-                match compute_breathe_step(started.elapsed(), breath_period, pwm_period, min_pulse)
-                {
+                let elapsed = started.elapsed();
+                let cycle_idx = (elapsed.as_millis() / 2400) as u64;
+                match compute_breathe_step(elapsed, breath_period, pwm_period, min_pulse) {
                     PwmStep::HoldOff(d) => {
-                        if !set_both(false, &mut current_lid_on, &mut side_writer) {
+                        if !set_both(false, cycle_idx, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -960,7 +966,7 @@ fn run_synced_led_loop(
                         }
                     }
                     PwmStep::HoldOn(d) => {
-                        if !set_both(true, &mut current_lid_on, &mut side_writer) {
+                        if !set_both(true, cycle_idx, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -971,7 +977,7 @@ fn run_synced_led_loop(
                         }
                     }
                     PwmStep::Pulse { on, off } => {
-                        if !set_both(true, &mut current_lid_on, &mut side_writer) {
+                        if !set_both(true, cycle_idx, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -981,7 +987,7 @@ fn run_synced_led_loop(
                         if is_stopped(&stop) {
                             break;
                         }
-                        if !set_both(false, &mut current_lid_on, &mut side_writer) {
+                        if !set_both(false, cycle_idx, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }

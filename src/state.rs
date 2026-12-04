@@ -11,6 +11,8 @@ pub enum SideLedColor {
     Off = 0,
     White = 1,
     Orange = 2,
+    Amber = 3,
+    Cycle = 4,
 }
 
 impl SideLedColor {
@@ -18,12 +20,28 @@ impl SideLedColor {
         match v {
             1 => Self::White,
             2 => Self::Orange,
+            3 => Self::Amber,
+            4 => Self::Cycle,
             _ => Self::Off,
         }
     }
 }
 
+/// Resolves the side LED color for a given 2.0s cycle index (`0, 1, 2, ...`):
+/// `Cycle` rotates White -> Orange -> Amber -> White -> ...
+pub fn resolve_side_led_color(color: SideLedColor, cycle_index: u64) -> SideLedColor {
+    match color {
+        SideLedColor::Cycle => match cycle_index % 3 {
+            0 => SideLedColor::White,
+            1 => SideLedColor::Orange,
+            _ => SideLedColor::Amber,
+        },
+        other => other,
+    }
+}
+
 /// Pure policy mapping closed-lid health signals to the dual-color ThinkPad USB-C side LED:
+/// - `Cycle`: rotates white -> orange -> amber every heartbeat cycle.
 /// - `Auto`: white when healthy, orange when network is down, CPU is hot, or battery is low.
 pub fn select_side_led_color(
     mode: SideLedMode,
@@ -33,8 +51,10 @@ pub fn select_side_led_color(
 ) -> SideLedColor {
     match mode {
         SideLedMode::Off => SideLedColor::Off,
+        SideLedMode::Cycle => SideLedColor::Cycle,
         SideLedMode::White => SideLedColor::White,
         SideLedMode::Orange => SideLedColor::Orange,
+        SideLedMode::Amber => SideLedColor::Amber,
         SideLedMode::Auto => {
             if net_down || overheat_warn || low_battery_warn {
                 SideLedColor::Orange
@@ -1363,9 +1383,22 @@ Sink Input #809
             SideLedColor::Orange
         );
         assert_eq!(
+            select_side_led_color(SideLedMode::Amber, false, false, false),
+            SideLedColor::Amber
+        );
+        assert_eq!(
+            select_side_led_color(SideLedMode::Cycle, false, false, false),
+            SideLedColor::Cycle
+        );
+        assert_eq!(
             select_side_led_color(SideLedMode::Off, true, true, true),
             SideLedColor::Off
         );
+
+        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 0), SideLedColor::White);
+        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 1), SideLedColor::Orange);
+        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 2), SideLedColor::Amber);
+        assert_eq!(resolve_side_led_color(SideLedColor::Cycle, 3), SideLedColor::White);
 
         assert_eq!(
             normalize_acpi_ec_path(r"\_SB_.PC00.LPCB.EC__"),

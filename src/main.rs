@@ -292,12 +292,16 @@ impl From<CliLidLedMode> for LidLedMode {
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliSideLedMode {
-    /// White blink when healthy, orange blink if net is down, CPU is hot, or battery is low
+    /// Loop white -> orange -> amber -> white in lockstep with the heartbeat (default)
+    Cycle,
+    /// White when healthy, orange if net is down, CPU is hot, or battery is low
     Auto,
-    /// Always blink white (EC LED 2) while closed
+    /// Always pulse white (EC LED 2) while closed
     White,
-    /// Always blink orange (EC LED 1) while closed
+    /// Always pulse orange (EC LED 1) while closed
     Orange,
+    /// Always pulse warm amber (EC LED 1 + LED 2) while closed
+    Amber,
     /// Do not touch the side LED
     Off,
 }
@@ -305,9 +309,11 @@ enum CliSideLedMode {
 impl From<CliSideLedMode> for SideLedMode {
     fn from(m: CliSideLedMode) -> Self {
         match m {
+            CliSideLedMode::Cycle => SideLedMode::Cycle,
             CliSideLedMode::Auto => SideLedMode::Auto,
             CliSideLedMode::White => SideLedMode::White,
             CliSideLedMode::Orange => SideLedMode::Orange,
+            CliSideLedMode::Amber => SideLedMode::Amber,
             CliSideLedMode::Off => SideLedMode::Off,
         }
     }
@@ -377,7 +383,7 @@ struct Cli {
     lid_led: CliLidLedMode,
 
     /// ThinkPad USB-C side LED mode while closed (requires writable /proc/acpi/call or sudo -n blinkpad)
-    #[arg(long, value_enum, default_value_t = CliSideLedMode::Auto)]
+    #[arg(long, value_enum, default_value_t = CliSideLedMode::Cycle)]
     side_led: CliSideLedMode,
 
     /// Host to ping while the lid is closed to instrument network connectivity

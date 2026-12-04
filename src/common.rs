@@ -47,18 +47,22 @@ impl LidLedMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideLedMode {
+    Cycle,
     Auto,
     White,
     Orange,
+    Amber,
     Off,
 }
 
 impl SideLedMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            SideLedMode::Cycle => "cycle",
             SideLedMode::Auto => "auto",
             SideLedMode::White => "white",
             SideLedMode::Orange => "orange",
+            SideLedMode::Amber => "amber",
             SideLedMode::Off => "off",
         }
     }
