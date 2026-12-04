@@ -6,29 +6,40 @@ use crate::common::{SensorReading, SideLedMode};
 pub const DEFAULT_EC_PATH: &str = r"\_SB.PC00.LPCB.EC";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideLedState {
-    Off,
-    WhiteBlink,
-    OrangeBlink,
+#[repr(u8)]
+pub enum SideLedColor {
+    Off = 0,
+    White = 1,
+    Orange = 2,
+}
+
+impl SideLedColor {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::White,
+            2 => Self::Orange,
+            _ => Self::Off,
+        }
+    }
 }
 
 /// Pure policy mapping closed-lid health signals to the dual-color ThinkPad USB-C side LED:
-/// - `Auto`: white blink when healthy, orange blink when network is down, CPU is hot, or battery is low.
-pub fn select_side_led_state(
+/// - `Auto`: white when healthy, orange when network is down, CPU is hot, or battery is low.
+pub fn select_side_led_color(
     mode: SideLedMode,
     net_down: bool,
     overheat_warn: bool,
     low_battery_warn: bool,
-) -> SideLedState {
+) -> SideLedColor {
     match mode {
-        SideLedMode::Off => SideLedState::Off,
-        SideLedMode::White => SideLedState::WhiteBlink,
-        SideLedMode::Orange => SideLedState::OrangeBlink,
+        SideLedMode::Off => SideLedColor::Off,
+        SideLedMode::White => SideLedColor::White,
+        SideLedMode::Orange => SideLedColor::Orange,
         SideLedMode::Auto => {
             if net_down || overheat_warn || low_battery_warn {
-                SideLedState::OrangeBlink
+                SideLedColor::Orange
             } else {
-                SideLedState::WhiteBlink
+                SideLedColor::White
             }
         }
     }
@@ -1328,32 +1339,32 @@ Sink Input #809
     #[test]
     fn side_led_policy_and_acpi_helpers() {
         assert_eq!(
-            select_side_led_state(SideLedMode::Auto, false, false, false),
-            SideLedState::WhiteBlink
+            select_side_led_color(SideLedMode::Auto, false, false, false),
+            SideLedColor::White
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::Auto, true, false, false),
-            SideLedState::OrangeBlink
+            select_side_led_color(SideLedMode::Auto, true, false, false),
+            SideLedColor::Orange
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::Auto, false, true, false),
-            SideLedState::OrangeBlink
+            select_side_led_color(SideLedMode::Auto, false, true, false),
+            SideLedColor::Orange
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::Auto, false, false, true),
-            SideLedState::OrangeBlink
+            select_side_led_color(SideLedMode::Auto, false, false, true),
+            SideLedColor::Orange
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::White, true, true, true),
-            SideLedState::WhiteBlink
+            select_side_led_color(SideLedMode::White, true, true, true),
+            SideLedColor::White
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::Orange, false, false, false),
-            SideLedState::OrangeBlink
+            select_side_led_color(SideLedMode::Orange, false, false, false),
+            SideLedColor::Orange
         );
         assert_eq!(
-            select_side_led_state(SideLedMode::Off, true, true, true),
-            SideLedState::Off
+            select_side_led_color(SideLedMode::Off, true, true, true),
+            SideLedColor::Off
         );
 
         assert_eq!(
@@ -1361,8 +1372,8 @@ Sink Input #809
             r"\_SB.PC00.LPCB.EC"
         );
         assert_eq!(
-            format_acpi_led_cmd(r"\_SB.PC00.LPCB.EC", 2, 0xc0),
-            "\\_SB.PC00.LPCB.EC.LED 2 0xc0\n"
+            format_acpi_led_cmd(r"\_SB.PC00.LPCB.EC", 2, 0x80),
+            "\\_SB.PC00.LPCB.EC.LED 2 0x80\n"
         );
     }
 

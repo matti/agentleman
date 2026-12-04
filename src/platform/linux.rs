@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,11 +15,11 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, SideLedMode, WakeConfig};
 use crate::state::{
-    DEFAULT_EC_PATH, NetSample, PwmStep, SideLedState, SoundKind, compute_breathe_step,
+    DEFAULT_EC_PATH, NetSample, PwmStep, SideLedColor, SoundKind, compute_breathe_step,
     compute_fade_volumes, format_acpi_led_cmd, generate_sound_pcm, next_blink_state,
     next_heartbeat_state, normalize_acpi_ec_path, parse_ip_route_dev, parse_ping_rtt_ms,
     parse_proc_net_route_default, parse_unmuted_sink_inputs, parse_wpctl_volume,
-    select_side_led_state, should_disable_bluetooth, should_disable_idle_wifi,
+    select_side_led_color, should_disable_bluetooth, should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
@@ -28,7 +29,7 @@ const ACPI_CALL_PATH: &str = "/proc/acpi/call";
 const SIDE_ORANGE_EC_IDX: u8 = 1;
 const SIDE_WHITE_EC_IDX: u8 = 2;
 const EC_LED_OFF: u8 = 0x00;
-const EC_LED_BLINK: u8 = 0xc0;
+const EC_LED_ON: u8 = 0x80;
 
 struct PowerProfileHold {
     dest: &'static str,
@@ -72,12 +73,12 @@ enum SideLedBackend {
     SudoBlinkpad,
 }
 
-struct SideLedController {
+struct SideLedWriter {
     backend: SideLedBackend,
-    current: SideLedState,
+    lit_color: SideLedColor,
 }
 
-impl SideLedController {
+impl SideLedWriter {
     fn probe() -> Option<Self> {
         if !Path::new(ACPI_CALL_PATH).exists() {
             return None;
@@ -86,7 +87,7 @@ impl SideLedController {
             let ec_path = discover_ec_path().unwrap_or_else(|| DEFAULT_EC_PATH.to_string());
             return Some(Self {
                 backend: SideLedBackend::AcpiCall { ec_path },
-                current: SideLedState::Off,
+                lit_color: SideLedColor::Off,
             });
         }
         // Fallback: passwordless sudo for blinkpad if configured by user
@@ -101,65 +102,59 @@ impl SideLedController {
         if ok {
             return Some(Self {
                 backend: SideLedBackend::SudoBlinkpad,
-                current: SideLedState::Off,
+                lit_color: SideLedColor::Off,
             });
         }
         None
     }
 
-    fn set_state(&mut self, state: SideLedState) {
-        if self.current == state {
+    fn set(&mut self, color: SideLedColor, on: bool) {
+        let target = if on { color } else { SideLedColor::Off };
+        if self.lit_color == target {
             return;
         }
-        match &self.backend {
-            SideLedBackend::AcpiCall { ec_path } => match state {
-                SideLedState::Off => {
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_OFF),
-                    );
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_OFF),
-                    );
-                }
-                SideLedState::WhiteBlink => {
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_OFF),
-                    );
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_BLINK),
-                    );
-                }
-                SideLedState::OrangeBlink => {
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_WHITE_EC_IDX, EC_LED_OFF),
-                    );
-                    let _ = fs::write(
-                        ACPI_CALL_PATH,
-                        format_acpi_led_cmd(ec_path, SIDE_ORANGE_EC_IDX, EC_LED_BLINK),
-                    );
-                }
-            },
-            SideLedBackend::SudoBlinkpad => match state {
-                SideLedState::Off => {
-                    run_sudo_blinkpad(&["off", "side-orange"]);
-                    run_sudo_blinkpad(&["off", "side-white"]);
-                }
-                SideLedState::WhiteBlink => {
-                    run_sudo_blinkpad(&["off", "side-orange"]);
-                    run_sudo_blinkpad(&["blink", "side-white"]);
-                }
-                SideLedState::OrangeBlink => {
-                    run_sudo_blinkpad(&["off", "side-white"]);
-                    run_sudo_blinkpad(&["blink", "side-orange"]);
-                }
-            },
+        // Turn off previously lit channel if switching colors or turning off
+        match self.lit_color {
+            SideLedColor::White => self.write_channel(SideLedColor::White, false),
+            SideLedColor::Orange => self.write_channel(SideLedColor::Orange, false),
+            SideLedColor::Off => {}
         }
-        self.current = state;
+        // Turn on target channel if requested
+        match target {
+            SideLedColor::White => self.write_channel(SideLedColor::White, true),
+            SideLedColor::Orange => self.write_channel(SideLedColor::Orange, true),
+            SideLedColor::Off => {}
+        }
+        self.lit_color = target;
+    }
+
+    fn off_all(&mut self) {
+        self.write_channel(SideLedColor::Orange, false);
+        self.write_channel(SideLedColor::White, false);
+        self.lit_color = SideLedColor::Off;
+    }
+
+    fn write_channel(&self, color: SideLedColor, on: bool) {
+        match &self.backend {
+            SideLedBackend::AcpiCall { ec_path } => {
+                let idx = match color {
+                    SideLedColor::Orange => SIDE_ORANGE_EC_IDX,
+                    SideLedColor::White => SIDE_WHITE_EC_IDX,
+                    SideLedColor::Off => return,
+                };
+                let byte = if on { EC_LED_ON } else { EC_LED_OFF };
+                let _ = fs::write(ACPI_CALL_PATH, format_acpi_led_cmd(ec_path, idx, byte));
+            }
+            SideLedBackend::SudoBlinkpad => {
+                let name = match color {
+                    SideLedColor::Orange => "side-orange",
+                    SideLedColor::White => "side-white",
+                    SideLedColor::Off => return,
+                };
+                let verb = if on { "on" } else { "off" };
+                run_sudo_blinkpad(&[verb, name]);
+            }
+        }
     }
 }
 
@@ -223,7 +218,7 @@ pub struct WakeGuard {
     gnome_inhibit_cookie: Option<u32>,
     power_profile_hold: Option<PowerProfileHold>,
     lid_led_guard: Option<LidLedGuard>,
-    side_led: Option<SideLedController>,
+    side_led_color: Arc<AtomicU8>,
     disabled_bt_adapters: Vec<String>,
     saved_kbd_backlight: Option<i32>,
     disabled_wifi: bool,
@@ -289,7 +284,7 @@ impl WakeGuard {
             gnome_inhibit_cookie: gnome_cookie,
             power_profile_hold: None,
             lid_led_guard: None,
-            side_led: None,
+            side_led_color: Arc::new(AtomicU8::new(SideLedColor::Off as u8)),
             disabled_bt_adapters: Vec::new(),
             saved_kbd_backlight: None,
             disabled_wifi: false,
@@ -346,44 +341,55 @@ impl WakeGuard {
             }
         }
 
-        if self.cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir() {
-            match start_lid_led(self.cfg.lid_led) {
-                Ok((led_guard, label, note)) => {
+        let side_writer = if self.cfg.side_led != SideLedMode::Off {
+            let initial_color = select_side_led_color(self.cfg.side_led, false, false, false);
+            self.side_led_color
+                .store(initial_color as u8, Ordering::Relaxed);
+            SideLedWriter::probe()
+        } else {
+            self.side_led_color
+                .store(SideLedColor::Off as u8, Ordering::Relaxed);
+            None
+        };
+
+        let want_lid = self.cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir();
+        if want_lid || side_writer.is_some() {
+            let effective_pattern = if want_lid {
+                self.cfg.lid_led
+            } else {
+                LidLedMode::Heartbeat
+            };
+            match start_synced_leds(
+                want_lid,
+                effective_pattern,
+                side_writer,
+                Arc::clone(&self.side_led_color),
+            ) {
+                Ok((led_guard, labels, note)) => {
                     self.lid_led_guard = Some(led_guard);
-                    summary.push(label);
+                    summary.extend(labels);
                     if let Some(w) = note {
                         warnings.push(w);
                     }
                 }
                 Err(e) => {
-                    warnings.push(format!("Could not pulse ThinkPad lid LED: {e}"));
+                    warnings.push(format!("Could not pulse ThinkPad LEDs: {e}"));
                 }
-            }
-        }
-
-        if self.cfg.side_led != SideLedMode::Off {
-            if let Some(mut ctrl) = SideLedController::probe() {
-                let initial = select_side_led_state(self.cfg.side_led, false, false, false);
-                ctrl.set_state(initial);
-                self.side_led = Some(ctrl);
-                summary.push(format!("side-led ({})", self.cfg.side_led.as_str()));
             }
         }
 
         ActiveProtection { summary, warnings }
     }
 
-    /// Updates the ThinkPad dual-color USB-C side LED while closed (white = healthy,
-    /// orange = network down / hot / low battery). No-op if not engaged or unavailable.
+    /// Updates the ThinkPad dual-color USB-C side LED color while closed (white = healthy,
+    /// orange = network down / hot / low battery). Synced in lockstep with the lid heartbeat.
     pub fn update_side_led(&mut self, net_down: bool, overheat_warn: bool, low_battery_warn: bool) {
         if !self.closed_lid_engaged {
             return;
         }
-        if let Some(ref mut ctrl) = self.side_led {
-            let desired =
-                select_side_led_state(self.cfg.side_led, net_down, overheat_warn, low_battery_warn);
-            ctrl.set_state(desired);
-        }
+        let desired =
+            select_side_led_color(self.cfg.side_led, net_down, overheat_warn, low_battery_warn);
+        self.side_led_color.store(desired as u8, Ordering::Relaxed);
     }
 
     /// Disengages closed-lid protections (restores power profile, Bluetooth, keyboard backlight,
@@ -397,9 +403,8 @@ impl WakeGuard {
         if let Some(mut led) = self.lid_led_guard.take() {
             led.stop();
         }
-        if let Some(mut side) = self.side_led.take() {
-            side.set_state(SideLedState::Off);
-        }
+        self.side_led_color
+            .store(SideLedColor::Off as u8, Ordering::Relaxed);
 
         if let Some(conn) = self.system_conn.as_ref() {
             if let Some(hold) = self.power_profile_hold.take() {
@@ -757,50 +762,73 @@ fn set_led_brightness_logind(conn: &Connection, value: u32) -> Result<(), String
     .map_err(|e| e.to_string())
 }
 
-fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String>), String> {
-    let dir = Path::new(LID_LED_DIR);
-    let max_brightness = fs::read_to_string(dir.join("max_brightness"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(255);
-    let initial_brightness = fs::read_to_string(dir.join("brightness"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(max_brightness);
-
-    // Hardware blink via /proc/acpi/ibm/led when Blink is requested and writable (0% CPU)
-    if mode == LidLedMode::Blink && fs::write(IBM_LED_PROC, "10 blink\n").is_ok() {
-        return Ok((
-            LidLedGuard::HardwareBlink {
-                initial_on: initial_brightness > 0,
-            },
-            "lid-led (hw blink)".to_string(),
-            None,
-        ));
-    }
-
-    // Prefer direct sysfs write if permitted (root or udev rule), else rootless logind SetBrightness
+fn start_synced_leds(
+    want_lid: bool,
+    mode: LidLedMode,
+    mut side_writer: Option<SideLedWriter>,
+    side_color: Arc<AtomicU8>,
+) -> Result<(LidLedGuard, Vec<String>, Option<String>), String> {
     let mut effective_mode = mode;
     let mut note = None;
+    let mut labels = Vec::new();
 
-    let writer = match OpenOptions::new().write(true).open(dir.join("brightness")) {
-        Ok(file) => LedWriter::Sysfs(file),
-        Err(_) => {
-            if mode == LidLedMode::Breathe {
-                effective_mode = LidLedMode::Heartbeat;
-                note = Some(format!(
-                    "lid-led breathe requires direct write access to {LID_LED_DIR}/brightness; using heartbeat instead"
-                ));
-            }
-            let conn = Connection::system()
-                .map_err(|e| format!("system D-Bus connection failed: {e}"))?;
-            // Verify SetBrightness works in the current session before spawning the thread
-            set_led_brightness_logind(&conn, initial_brightness)
-                .map_err(|e| format!("logind SetBrightness failed: {e}"))?;
-            LedWriter::Logind(conn)
+    // Hardware blink via /proc/acpi/ibm/led when Blink is requested without side LED
+    if want_lid && side_writer.is_none() && mode == LidLedMode::Blink {
+        let dir = Path::new(LID_LED_DIR);
+        let initial_brightness = fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(255);
+        if fs::write(IBM_LED_PROC, "10 blink\n").is_ok() {
+            return Ok((
+                LidLedGuard::HardwareBlink {
+                    initial_on: initial_brightness > 0,
+                },
+                vec!["lid-led (hw blink)".to_string()],
+                None,
+            ));
         }
+    }
+
+    let lid_state = if want_lid {
+        let dir = Path::new(LID_LED_DIR);
+        let max_brightness = fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(255);
+        let initial_brightness = fs::read_to_string(dir.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(max_brightness);
+
+        let writer = match OpenOptions::new().write(true).open(dir.join("brightness")) {
+            Ok(file) => LedWriter::Sysfs(file),
+            Err(_) => {
+                if mode == LidLedMode::Breathe {
+                    effective_mode = LidLedMode::Heartbeat;
+                    note = Some(format!(
+                        "lid-led breathe requires direct write access to {LID_LED_DIR}/brightness; using heartbeat instead"
+                    ));
+                }
+                let conn = Connection::system()
+                    .map_err(|e| format!("system D-Bus connection failed: {e}"))?;
+                set_led_brightness_logind(&conn, initial_brightness)
+                    .map_err(|e| format!("logind SetBrightness failed: {e}"))?;
+                LedWriter::Logind(conn)
+            }
+        };
+        labels.push(format!("lid-led ({})", effective_mode.as_str()));
+        Some((writer, max_brightness, initial_brightness))
+    } else {
+        None
     };
+
+    if let Some(ref mut side) = side_writer {
+        // Ensure both side LED channels start cleanly off before the first synced pulse
+        side.off_all();
+        labels.push(format!("side-led ({})", effective_mode.as_str()));
+    }
 
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_bg = Arc::clone(&stop);
@@ -808,13 +836,7 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String
     let handle = thread::Builder::new()
         .name("lid-led".to_string())
         .spawn(move || {
-            run_lid_led_loop(
-                writer,
-                effective_mode,
-                max_brightness,
-                initial_brightness,
-                stop_bg,
-            );
+            run_synced_led_loop(lid_state, side_writer, side_color, effective_mode, stop_bg);
         })
         .map_err(|e| format!("failed to spawn lid-led thread: {e}"))?;
 
@@ -823,7 +845,7 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String
             stop,
             handle: Some(handle),
         },
-        format!("lid-led ({})", effective_mode.as_str()),
+        labels,
         note,
     ))
 }
@@ -846,34 +868,43 @@ fn wait_stop(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
     *guard
 }
 
-fn run_lid_led_loop(
-    writer: LedWriter,
+fn run_synced_led_loop(
+    lid_state: Option<(LedWriter, u32, u32)>,
+    mut side_writer: Option<SideLedWriter>,
+    side_color: Arc<AtomicU8>,
     mode: LidLedMode,
-    max_brightness: u32,
-    initial_brightness: u32,
     stop: Arc<(Mutex<bool>, Condvar)>,
 ) {
     let started = Instant::now();
-    let mut current_on: Option<bool> = None;
+    let mut current_lid_on: Option<bool> = None;
 
-    let set_state = |on: bool, current: &mut Option<bool>| -> bool {
-        if *current == Some(on) {
-            return true;
+    let set_both = |on: bool,
+                    lid_on_cache: &mut Option<bool>,
+                    side: &mut Option<SideLedWriter>|
+     -> bool {
+        let mut lid_ok = true;
+        if let Some((ref writer, max_br, _)) = lid_state {
+            if *lid_on_cache != Some(on) {
+                let val = if on { max_br } else { 0 };
+                if writer.set(val).is_ok() {
+                    *lid_on_cache = Some(on);
+                } else {
+                    lid_ok = false;
+                }
+            }
         }
-        let val = if on { max_brightness } else { 0 };
-        if writer.set(val).is_ok() {
-            *current = Some(on);
-            true
-        } else {
-            false
+        if let Some(sw) = side.as_mut() {
+            let color = SideLedColor::from_u8(side_color.load(Ordering::Relaxed));
+            sw.set(color, on);
         }
+        lid_ok
     };
 
     match mode {
         LidLedMode::Heartbeat => {
             while !is_stopped(&stop) {
                 let (on, wait_dur) = next_heartbeat_state(started.elapsed());
-                if !set_state(on, &mut current_on) {
+                if !set_both(on, &mut current_lid_on, &mut side_writer) {
                     if wait_stop(&stop, Duration::from_millis(500)) {
                         break;
                     }
@@ -888,7 +919,7 @@ fn run_lid_led_loop(
             let cycle = Duration::from_millis(2000);
             while !is_stopped(&stop) {
                 let (on, wait_dur) = next_blink_state(started.elapsed(), cycle);
-                if !set_state(on, &mut current_on) {
+                if !set_both(on, &mut current_lid_on, &mut side_writer) {
                     if wait_stop(&stop, Duration::from_millis(500)) {
                         break;
                     }
@@ -904,7 +935,9 @@ fn run_lid_led_loop(
             let cal_start = Instant::now();
             let mut toggles: u32 = 0;
             while cal_start.elapsed() < Duration::from_millis(250) && !is_stopped(&stop) {
-                let _ = writer.set(if (toggles & 1) == 0 { max_brightness } else { 0 });
+                if let Some((ref writer, max_br, _)) = lid_state {
+                    let _ = writer.set(if (toggles & 1) == 0 { max_br } else { 0 });
+                }
                 toggles += 1;
             }
             let per_toggle = cal_start.elapsed() / toggles.max(1);
@@ -916,7 +949,7 @@ fn run_lid_led_loop(
                 match compute_breathe_step(started.elapsed(), breath_period, pwm_period, min_pulse)
                 {
                     PwmStep::HoldOff(d) => {
-                        if !set_state(false, &mut current_on) {
+                        if !set_both(false, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -927,7 +960,7 @@ fn run_lid_led_loop(
                         }
                     }
                     PwmStep::HoldOn(d) => {
-                        if !set_state(true, &mut current_on) {
+                        if !set_both(true, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -938,7 +971,7 @@ fn run_lid_led_loop(
                         }
                     }
                     PwmStep::Pulse { on, off } => {
-                        if !set_state(true, &mut current_on) {
+                        if !set_both(true, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -948,7 +981,7 @@ fn run_lid_led_loop(
                         if is_stopped(&stop) {
                             break;
                         }
-                        if !set_state(false, &mut current_on) {
+                        if !set_both(false, &mut current_lid_on, &mut side_writer) {
                             if wait_stop(&stop, Duration::from_millis(500)) {
                                 break;
                             }
@@ -962,8 +995,13 @@ fn run_lid_led_loop(
         LidLedMode::Off => {}
     }
 
-    // Restore original LED brightness before returning
-    let _ = writer.set(initial_brightness);
+    // Restore original lid LED brightness and turn off side LED channels cleanly
+    if let Some((ref writer, _, initial_br)) = lid_state {
+        let _ = writer.set(initial_br);
+    }
+    if let Some(ref mut side) = side_writer {
+        side.off_all();
+    }
 }
 
 fn read_lid_led_on() -> Option<bool> {
