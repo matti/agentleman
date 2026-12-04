@@ -1,7 +1,7 @@
 use std::process::{Child, Command, Stdio};
 
 use crate::common::{ActiveProtection, SensorReading, WakeConfig};
-use crate::state::{NetSample, parse_ping_rtt_ms};
+use crate::state::{NetSample, SoundKind, parse_ping_rtt_ms};
 
 pub struct WakeGuard {
     caffeinate: Option<Child>,
@@ -210,11 +210,15 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
 }
 
-pub fn play_sleep_beep(urgent: bool) {
-    let count = if urgent { 3 } else { 2 };
+pub fn play_sound(kind: SoundKind) {
+    let (sound, count) = match kind {
+        SoundKind::LidClose => ("/System/Library/Sounds/Glass.aiff", 1),
+        SoundKind::Sleep => ("/System/Library/Sounds/Ping.aiff", 2),
+        SoundKind::UrgentSleep => ("/System/Library/Sounds/Ping.aiff", 3),
+    };
     for _ in 0..count {
         let _ = Command::new("afplay")
-            .arg("/System/Library/Sounds/Ping.aiff")
+            .arg(sound)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

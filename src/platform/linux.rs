@@ -14,7 +14,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
 use crate::state::{
-    NetSample, PwmStep, compute_breathe_step, generate_sleep_beep_pcm, next_blink_state,
+    NetSample, PwmStep, SoundKind, compute_breathe_step, generate_sound_pcm, next_blink_state,
     next_heartbeat_state, parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
     should_disable_bluetooth, should_disable_idle_wifi,
 };
@@ -1310,8 +1310,13 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
 }
 
-pub fn play_sleep_beep(urgent: bool) {
-    let pcm = generate_sleep_beep_pcm(44_100, urgent);
+pub fn play_sound(kind: SoundKind) {
+    let pcm = generate_sound_pcm(44_100, kind);
+    let volume = match kind {
+        SoundKind::LidClose => "0.65",
+        SoundKind::Sleep => "0.70",
+        SoundKind::UrgentSleep => "0.80",
+    };
     let players: &[(&str, &[&str])] = &[
         (
             "pw-play",
@@ -1323,7 +1328,7 @@ pub fn play_sleep_beep(urgent: bool) {
                 "--format",
                 "s16",
                 "--volume",
-                "0.75",
+                volume,
                 "-",
             ],
         ),

@@ -94,31 +94,114 @@ pub fn should_disable_idle_wifi(
     }
 }
 
-/// Generates a clean mono 16-bit signed little-endian PCM buffer with smooth
-/// fade-in/fade-out envelopes for audible sleep notification beeps.
-/// - `urgent = false`: 2 calm descending beeps (timeout / command finished)
-/// - `urgent = true`:  3 sharper beeps (low battery / thermal guard)
-pub fn generate_sleep_beep_pcm(sample_rate: u32, urgent: bool) -> Vec<u8> {
-    let pattern: &[(f64, u32)] = if urgent {
-        &[
-            (0.0, 40),
-            (980.0, 120),
-            (0.0, 80),
-            (980.0, 120),
-            (0.0, 80),
-            (660.0, 200),
-            (0.0, 40),
-        ]
-    } else {
-        &[
-            (0.0, 40),
-            (880.0, 130),
-            (0.0, 90),
-            (660.0, 180),
-            (0.0, 40),
-        ]
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundKind {
+    /// Warm rising fifth chime (C5 -> G5) confirming closed-lid mode engaged
+    LidClose,
+    /// Gentle descending fifth chime (G5 -> C5) before scheduled/command-end suspend
+    Sleep,
+    /// Three sharper alert beeps before thermal/battery safety suspend
+    UrgentSleep,
+}
 
+/// Generates a clean mono 16-bit signed little-endian PCM buffer for audio feedback.
+/// - `LidClose`: warm overlapping rising-fifth bell chime (C5 -> G5)
+/// - `Sleep`: gentle descending-fifth bell chime (G5 -> C5)
+/// - `UrgentSleep`: three crisp warning beeps for thermal/battery safety trips
+pub fn generate_sound_pcm(sample_rate: u32, kind: SoundKind) -> Vec<u8> {
+    match kind {
+        SoundKind::LidClose => {
+            // Warm rising fifth (C5 = 523.25 Hz -> G5 = 783.99 Hz), softly overlapping
+            synthesize_chime(
+                sample_rate,
+                480,
+                &[
+                    (30, 523.25, 240, 0.38),
+                    (135, 783.99, 310, 0.42),
+                ],
+            )
+        }
+        SoundKind::Sleep => {
+            // Gentle descending fifth (G5 -> C5)
+            synthesize_chime(
+                sample_rate,
+                560,
+                &[
+                    (30, 783.99, 250, 0.38),
+                    (165, 523.25, 350, 0.40),
+                ],
+            )
+        }
+        SoundKind::UrgentSleep => {
+            // Three distinct alert tones
+            synthesize_beeps(
+                sample_rate,
+                &[
+                    (0.0, 40),
+                    (980.0, 120),
+                    (0.0, 80),
+                    (980.0, 120),
+                    (0.0, 80),
+                    (660.0, 200),
+                    (0.0, 40),
+                ],
+            )
+        }
+    }
+}
+
+/// Mixes overlapping warm bell-like notes `(start_ms, freq_hz, dur_ms, gain)` with
+/// soft 2nd/3rd harmonics, smooth 8ms attack, and natural exponential decay.
+fn synthesize_chime(
+    sample_rate: u32,
+    total_ms: u32,
+    notes: &[(u32, f64, u32, f64)],
+) -> Vec<u8> {
+    let total_samples = ((sample_rate as u64 * total_ms as u64) / 1000) as usize;
+    let mut mix = vec![0.0_f64; total_samples];
+    let sr = sample_rate as f64;
+    let attack_s = 0.008;
+
+    for &(start_ms, freq, dur_ms, gain) in notes {
+        let start_idx = ((sample_rate as u64 * start_ms as u64) / 1000) as usize;
+        let count = ((sample_rate as u64 * dur_ms as u64) / 1000) as usize;
+        let dur_s = dur_ms as f64 / 1000.0;
+        let tau = dur_s * 0.38;
+
+        for i in 0..count {
+            let idx = start_idx + i;
+            if idx >= total_samples {
+                break;
+            }
+            let t = i as f64 / sr;
+            let attack = (t / attack_s).min(1.0);
+            let decay = (-t / tau).exp();
+            // Smooth tail taper over final 12ms to guarantee zero click
+            let rem_s = (count - 1 - i) as f64 / sr;
+            let tail = (rem_s / 0.012).min(1.0);
+            let env = attack * decay * tail;
+
+            // Fundamental + soft 2nd & 3rd harmonics (harmonics decay slightly faster)
+            let w = 2.0 * PI * freq * t;
+            let h2_decay = (-t / (tau * 0.6)).exp();
+            let h3_decay = (-t / (tau * 0.35)).exp();
+            let tone = 0.76 * w.sin()
+                + 0.19 * (2.0 * w).sin() * h2_decay
+                + 0.05 * (3.0 * w).sin() * h3_decay;
+
+            mix[idx] += tone * gain * env;
+        }
+    }
+
+    let mut out = Vec::with_capacity(total_samples * 2);
+    for s in mix {
+        let clamped = (s * i16::MAX as f64).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        out.extend_from_slice(&clamped.to_le_bytes());
+    }
+    out
+}
+
+fn synthesize_beeps(sample_rate: u32, pattern: &[(f64, u32)]) -> Vec<u8> {
     let total_ms: u32 = pattern.iter().map(|(_, ms)| *ms).sum();
     let total_samples = ((sample_rate as u64 * total_ms as u64) / 1000) as usize;
     let mut out = Vec::with_capacity(total_samples * 2);
@@ -1089,16 +1172,13 @@ mod tests {
     }
 
     #[test]
-    fn sleep_beep_pcm_has_expected_length_and_signal() {
-        let normal = generate_sleep_beep_pcm(44_100, false);
-        let urgent = generate_sleep_beep_pcm(44_100, true);
-        // Even byte count (16-bit samples) and urgent pattern is longer than normal
-        assert_eq!(normal.len() % 2, 0);
-        assert_eq!(urgent.len() % 2, 0);
-        assert!(urgent.len() > normal.len());
-        // Contains actual non-zero audio samples
-        assert!(normal.iter().any(|&b| b != 0));
-        assert!(urgent.iter().any(|&b| b != 0));
+    fn sound_pcm_generates_valid_non_silent_audio_for_all_kinds() {
+        for kind in [SoundKind::LidClose, SoundKind::Sleep, SoundKind::UrgentSleep] {
+            let pcm = generate_sound_pcm(44_100, kind);
+            assert_eq!(pcm.len() % 2, 0);
+            assert!(pcm.len() > 20_000);
+            assert!(pcm.iter().any(|&b| b != 0));
+        }
     }
 
     #[test]

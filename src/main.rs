@@ -15,7 +15,7 @@ use common::{LidLedMode, SensorReading, WakeConfig, format_duration, parse_durat
 use platform::WakeGuard;
 use state::{
     ClosedSessionSummary, ClosedSessionTracker, GuardConfig, GuardState, LidAction,
-    LidTestTracker, NetTracker, StopReason,
+    LidTestTracker, NetTracker, SoundKind, StopReason,
 };
 
 const DIVIDER: &str = "──────────────────────────────────────────────────────────────────────";
@@ -334,7 +334,7 @@ struct Cli {
     #[arg(long)]
     no_suspend: bool,
 
-    /// Do not play audible warning beeps before suspending
+    /// Do not play audible sounds (lid-close chime and pre-suspend beeps)
     #[arg(long)]
     no_beep: bool,
 
@@ -617,6 +617,11 @@ fn main() -> ExitCode {
         //    closed -> open: restore power profile + lid LED, wake lock-screen unlock prompt
         match state.on_lid_reading(platform::read_lid_closed()) {
             LidAction::EnteredClosed { lock_screen } => {
+                if !cli.no_beep {
+                    thread::spawn(|| {
+                        platform::play_sound(SoundKind::LidClose);
+                    });
+                }
                 let closed_prot = guard.engage_closed_lid();
                 if cli.ping_interval > 0 && net_probe.is_none() {
                     net_probe = Some(NetProbeGuard::start(
@@ -797,7 +802,7 @@ fn main() -> ExitCode {
                     false,
                 );
                 if !cli.no_beep {
-                    platform::play_sleep_beep(false);
+                    platform::play_sound(SoundKind::Sleep);
                 }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
@@ -818,7 +823,7 @@ fn main() -> ExitCode {
                     false,
                 );
                 if !cli.no_beep {
-                    platform::play_sleep_beep(false);
+                    platform::play_sound(SoundKind::Sleep);
                 }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("[agentleman] suspend failed: {e}");
@@ -834,7 +839,7 @@ fn main() -> ExitCode {
             platform::notify("agentleman: thermal guard!", &body, true);
             if should_suspend {
                 if !cli.no_beep {
-                    platform::play_sleep_beep(true);
+                    platform::play_sound(SoundKind::UrgentSleep);
                 }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
@@ -850,7 +855,7 @@ fn main() -> ExitCode {
             platform::notify("agentleman: battery guard!", &body, true);
             if should_suspend {
                 if !cli.no_beep {
-                    platform::play_sleep_beep(true);
+                    platform::play_sound(SoundKind::UrgentSleep);
                 }
                 if let Err(e) = platform::suspend_system() {
                     eprintln!("agentleman: suspend failed: {e}");
@@ -976,6 +981,11 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if platform::read_lid_closed() == Some(true) {
+                if !cli.no_beep {
+                    thread::spawn(|| {
+                        platform::play_sound(SoundKind::LidClose);
+                    });
+                }
                 let _ = guard.engage_closed_lid();
                 if !cli.no_lock_on_lid {
                     locked_ok = Some(platform::lock_screen());
@@ -1079,7 +1089,7 @@ fn run_lid_test(cli: &Cli) -> ExitCode {
         platform::notify("agentleman --test: safety guard!", &msg, true);
         if !cli.no_suspend {
             if !cli.no_beep {
-                platform::play_sleep_beep(true);
+                platform::play_sound(SoundKind::UrgentSleep);
             }
             let _ = platform::suspend_system();
         }
