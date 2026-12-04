@@ -94,6 +94,42 @@ pub fn should_disable_idle_wifi(
     }
 }
 
+/// Parses `wpctl get-volume @DEFAULT_AUDIO_SINK@` output into `(volume_linear, muted)`.
+/// Examples:
+///   "Volume: 0.00 [MUTED]" -> Some((0.0, true))
+///   "Volume: 0.45"         -> Some((0.45, false))
+pub fn parse_wpctl_volume(output: &str) -> Option<(f32, bool)> {
+    let trimmed = output.trim();
+    let rest = trimmed.strip_prefix("Volume:")?.trim();
+    let vol_str = rest.split_whitespace().next()?;
+    let vol = vol_str.parse::<f32>().ok()?;
+    let muted = rest.contains("[MUTED]");
+    Some((vol, muted))
+}
+
+/// Parses `pactl list sink-inputs` output and returns IDs of currently unmuted sink inputs.
+pub fn parse_unmuted_sink_inputs(output: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current_id: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            current_id = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Mute:") {
+            if rest.trim().eq_ignore_ascii_case("no") {
+                if let Some(id) = current_id.take() {
+                    result.push(id);
+                }
+            } else {
+                current_id = None;
+            }
+        }
+    }
+
+    result
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundKind {
     /// Warm rising fifth chime (C5 -> G5) confirming closed-lid mode engaged
@@ -1179,6 +1215,25 @@ mod tests {
             assert!(pcm.len() > 20_000);
             assert!(pcm.iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn parse_wpctl_and_sink_input_helpers() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0.0, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.45\n"), Some((0.45, false)));
+        assert_eq!(parse_wpctl_volume("garbage"), None);
+
+        let pactl = "\
+Sink Input #807
+\tDriver: PipeWire
+\tMute: no
+Sink Input #808
+\tDriver: PipeWire
+\tMute: yes
+Sink Input #809
+\tMute: no
+";
+        assert_eq!(parse_unmuted_sink_inputs(pactl), vec!["807", "809"]);
     }
 
     #[test]

@@ -16,7 +16,8 @@ use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
 use crate::state::{
     NetSample, PwmStep, SoundKind, compute_breathe_step, generate_sound_pcm, next_blink_state,
     next_heartbeat_state, parse_ip_route_dev, parse_ping_rtt_ms, parse_proc_net_route_default,
-    should_disable_bluetooth, should_disable_idle_wifi,
+    parse_unmuted_sink_inputs, parse_wpctl_volume, should_disable_bluetooth,
+    should_disable_idle_wifi,
 };
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
@@ -1310,12 +1311,111 @@ pub fn wake_unlock_prompt() -> Result<(), String> {
     Ok(())
 }
 
+struct TemporaryUnmuteGuard {
+    orig_vol: f32,
+    orig_muted: bool,
+    muted_inputs: Vec<String>,
+}
+
+impl TemporaryUnmuteGuard {
+    /// If the default sink is muted or below `target_vol`, temporarily mutes any other
+    /// unmuted streams (so background media cannot leak), unmutes the sink at a quiet
+    /// `target_vol`, and restores the exact original state on drop.
+    fn acquire(target_vol: f32) -> Option<Self> {
+        let out = Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (orig_vol, orig_muted) = parse_wpctl_volume(&text)?;
+
+        if !orig_muted && orig_vol >= target_vol {
+            return None;
+        }
+
+        // Mute other currently-unmuted streams before unmuting the sink so media doesn't burst out
+        let mut muted_inputs = Vec::new();
+        if orig_muted || orig_vol < 0.05 {
+            if let Ok(list) = Command::new("pactl").args(["list", "sink-inputs"]).output() {
+                if list.status.success() {
+                    let ids = parse_unmuted_sink_inputs(&String::from_utf8_lossy(&list.stdout));
+                    for id in ids {
+                        if Command::new("pactl")
+                            .args(["set-sink-input-mute", &id, "1"])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                        {
+                            muted_inputs.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let vol_arg = format!("{target_vol:.2}");
+        let _ = Command::new("wpctl")
+            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &vol_arg])
+            .status();
+        if orig_muted {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                .status();
+        }
+        // Brief settle so the PipeWire/ALSA path opens cleanly before playback starts
+        thread::sleep(Duration::from_millis(45));
+
+        Some(Self {
+            orig_vol,
+            orig_muted,
+            muted_inputs,
+        })
+    }
+}
+
+impl Drop for TemporaryUnmuteGuard {
+    fn drop(&mut self) {
+        // Restore sink mute and volume FIRST so other streams cannot leak when unmuted
+        if self.orig_muted {
+            let _ = Command::new("wpctl")
+                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "1"])
+                .status();
+        }
+        let vol_arg = format!("{:.2}", self.orig_vol);
+        let _ = Command::new("wpctl")
+            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &vol_arg])
+            .status();
+
+        for id in &self.muted_inputs {
+            let _ = Command::new("pactl")
+                .args(["set-sink-input-mute", id, "0"])
+                .status();
+        }
+    }
+}
+
 pub fn play_sound(kind: SoundKind) {
+    let target_sink_vol = match kind {
+        SoundKind::LidClose => 0.32,
+        SoundKind::Sleep => 0.38,
+        SoundKind::UrgentSleep => 0.45,
+    };
+    let boosted = TemporaryUnmuteGuard::acquire(target_sink_vol);
+
     let pcm = generate_sound_pcm(44_100, kind);
-    let volume = match kind {
-        SoundKind::LidClose => "0.65",
-        SoundKind::Sleep => "0.70",
-        SoundKind::UrgentSleep => "0.80",
+    // When we temporarily unmuted at a quiet target sink volume, play near full stream gain;
+    // when user already had audio unmuted, keep stream gain gentle so it's never jarring.
+    let stream_volume = if boosted.is_some() {
+        "0.90"
+    } else {
+        match kind {
+            SoundKind::LidClose => "0.50",
+            SoundKind::Sleep => "0.60",
+            SoundKind::UrgentSleep => "0.75",
+        }
     };
     let players: &[(&str, &[&str])] = &[
         (
@@ -1328,7 +1428,7 @@ pub fn play_sound(kind: SoundKind) {
                 "--format",
                 "s16",
                 "--volume",
-                volume,
+                stream_volume,
                 "-",
             ],
         ),
@@ -1362,10 +1462,16 @@ pub fn play_sound(kind: SoundKind) {
         }
         if let Ok(status) = child.wait() {
             if status.success() {
-                return;
+                break;
             }
         }
     }
+
+    if boosted.is_some() {
+        // Let PipeWire drain the tail of the chime before re-muting
+        thread::sleep(Duration::from_millis(60));
+    }
+    drop(boosted);
 }
 
 pub fn suspend_system() -> Result<(), String> {
