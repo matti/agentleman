@@ -12,7 +12,7 @@
   - Inhibits lid-switch suspend, sleep, and idle suspend (`systemd-logind` + `GNOME SessionManager`) without root privileges.
   - Locks the screen automatically the moment the lid closes (`org.gnome.ScreenSaver.Lock` with `loginctl lock-session` fallback).
   - Holds the `power-saver` profile (`UPower.PowerProfiles.HoldProfile`) to reduce backpack heat and restores the previous profile on exit.
-  - **ThinkPad lid LED pulse:** smoothly breathes the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) while active without root (via `systemd-logind` `SetBrightness`, or direct sysfs / EC hardware blink when writable) and restores it on exit. Silently skipped on non-ThinkPad hardware.
+  - **ThinkPad lid LED pulse:** pulses the red ThinkPad lid logo dot (`tpacpi::lid_logo_dot`) in a calm heartbeat while active without root (via `systemd-logind` `SetBrightness`) and restores it on exit. Also supports `blink` (EC hardware blink when writable) and `breathe` (smooth software PWM when sysfs is directly writable via a udev rule). Silently skipped on non-ThinkPad hardware.
   - **Thermal guard:** releases inhibitors and suspends the laptop if CPU temperature stays at or above the threshold (default `85 °C` for `15s`).
   - **Battery guard:** releases inhibitors and suspends if the battery discharges to or below the threshold (default `15%`).
   - **Command wrapper:** `agentleman -- <command>` stays awake until the command exits; if the lid is still closed when it finishes, the laptop suspends automatically.
@@ -41,7 +41,7 @@ agentleman --help              # show all flags
 | `--no-power-saver` | off | Do not hold the `power-saver` profile |
 | `--no-lock-on-lid` | off | Do not lock the screen automatically when the lid closes |
 | `--no-suspend` | off | Release inhibitors on exit/trip without calling suspend |
-| `--lid-led <MODE>` | `breathe` | ThinkPad lid logo dot LED mode: `breathe`, `blink`, or `off` |
+| `--lid-led <MODE>` | `heartbeat` | ThinkPad lid logo dot LED mode: `heartbeat`, `blink`, `breathe`, or `off` |
 | `--status` | off | Print current sensor readings and exit |
 | `--test` | off | Run interactive lid-close verification test |
 | `-q, --quiet` | off | Suppress live status bar |

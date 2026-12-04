@@ -12,7 +12,7 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedValue, Value};
 
 use crate::common::{ActiveProtection, LidLedMode, SensorReading, WakeConfig};
-use crate::state::{PwmStep, compute_blink_on, compute_breathe_step};
+use crate::state::{PwmStep, compute_blink_on, compute_breathe_step, compute_heartbeat_on};
 
 const LID_LED_NAME: &str = "tpacpi::lid_logo_dot";
 const LID_LED_DIR: &str = "/sys/class/leds/tpacpi::lid_logo_dot";
@@ -129,9 +129,12 @@ impl WakeGuard {
         let mut lid_led_guard = None;
         if cfg.lid_led != LidLedMode::Off && Path::new(LID_LED_DIR).is_dir() {
             match start_lid_led(cfg.lid_led) {
-                Ok((led_guard, label)) => {
+                Ok((led_guard, label, note)) => {
                     lid_led_guard = Some(led_guard);
                     summary.push(label);
+                    if let Some(w) = note {
+                        warnings.push(w);
+                    }
                 }
                 Err(e) => {
                     warnings.push(format!("Could not pulse ThinkPad lid LED: {e}"));
@@ -264,10 +267,6 @@ impl LedWriter {
             LedWriter::Logind(conn) => set_led_brightness_logind(conn, value),
         }
     }
-
-    fn is_sysfs(&self) -> bool {
-        matches!(self, LedWriter::Sysfs(_))
-    }
 }
 
 fn set_led_brightness_logind(conn: &Connection, value: u32) -> Result<(), String> {
@@ -282,7 +281,7 @@ fn set_led_brightness_logind(conn: &Connection, value: u32) -> Result<(), String
     .map_err(|e| e.to_string())
 }
 
-fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String), String> {
+fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String, Option<String>), String> {
     let dir = Path::new(LID_LED_DIR);
     let max_brightness = fs::read_to_string(dir.join("max_brightness"))
         .ok()
@@ -301,13 +300,23 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String), String> {
                 initial_on: initial_brightness > 0,
             },
             "lid-led (hw blink)".to_string(),
+            None,
         ));
     }
 
     // Prefer direct sysfs write if permitted (root or udev rule), else rootless logind SetBrightness
+    let mut effective_mode = mode;
+    let mut note = None;
+
     let writer = match OpenOptions::new().write(true).open(dir.join("brightness")) {
         Ok(file) => LedWriter::Sysfs(file),
         Err(_) => {
+            if mode == LidLedMode::Breathe {
+                effective_mode = LidLedMode::Heartbeat;
+                note = Some(format!(
+                    "lid-led breathe requires direct write access to {LID_LED_DIR}/brightness; using heartbeat instead"
+                ));
+            }
             let conn = Connection::system()
                 .map_err(|e| format!("system D-Bus connection failed: {e}"))?;
             // Verify SetBrightness works in the current session before spawning the thread
@@ -323,7 +332,13 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String), String> {
     let handle = thread::Builder::new()
         .name("lid-led".to_string())
         .spawn(move || {
-            run_lid_led_loop(writer, mode, max_brightness, initial_brightness, stop_bg);
+            run_lid_led_loop(
+                writer,
+                effective_mode,
+                max_brightness,
+                initial_brightness,
+                stop_bg,
+            );
         })
         .map_err(|e| format!("failed to spawn lid-led thread: {e}"))?;
 
@@ -332,7 +347,8 @@ fn start_lid_led(mode: LidLedMode) -> Result<(LidLedGuard, String), String> {
             stop,
             handle: Some(handle),
         },
-        format!("lid-led ({})", mode.as_str()),
+        format!("lid-led ({})", effective_mode.as_str()),
+        note,
     ))
 }
 
@@ -360,13 +376,40 @@ fn run_lid_led_loop(
     };
 
     match mode {
+        LidLedMode::Heartbeat => {
+            while !stop.load(Ordering::Relaxed) {
+                let on = compute_heartbeat_on(started.elapsed());
+                if !set_state(on, &mut current_on) {
+                    sleep_interruptible(Duration::from_millis(500), &stop);
+                    continue;
+                }
+                sleep_interruptible(Duration::from_millis(30), &stop);
+            }
+        }
+        LidLedMode::Blink => {
+            let cycle = Duration::from_millis(2000);
+            while !stop.load(Ordering::Relaxed) {
+                let on = compute_blink_on(started.elapsed(), cycle);
+                if !set_state(on, &mut current_on) {
+                    sleep_interruptible(Duration::from_millis(500), &stop);
+                    continue;
+                }
+                sleep_interruptible(Duration::from_millis(50), &stop);
+            }
+        }
         LidLedMode::Breathe => {
-            let breath_period = Duration::from_millis(2600);
-            let (pwm_period, min_pulse) = if writer.is_sysfs() {
-                (Duration::from_millis(10), Duration::from_micros(800))
-            } else {
-                (Duration::from_millis(14), Duration::from_micros(1400))
-            };
+            // Measure actual direct sysfs write speed to pick a flicker-free PWM period
+            let cal_start = Instant::now();
+            let mut toggles: u32 = 0;
+            while cal_start.elapsed() < Duration::from_millis(250) && !stop.load(Ordering::Relaxed)
+            {
+                let _ = writer.set(if (toggles & 1) == 0 { max_brightness } else { 0 });
+                toggles += 1;
+            }
+            let per_toggle = cal_start.elapsed() / toggles.max(1);
+            let pwm_period = (per_toggle * 12).max(Duration::from_millis(10));
+            let min_pulse = (per_toggle * 2).max(Duration::from_micros(500));
+            let breath_period = Duration::from_millis(2400);
 
             while !stop.load(Ordering::Relaxed) {
                 match compute_breathe_step(started.elapsed(), breath_period, pwm_period, min_pulse)
@@ -401,17 +444,6 @@ fn run_lid_led_loop(
                         thread::sleep(off);
                     }
                 }
-            }
-        }
-        LidLedMode::Blink => {
-            let cycle = Duration::from_millis(1600);
-            while !stop.load(Ordering::Relaxed) {
-                let on = compute_blink_on(started.elapsed(), cycle);
-                if !set_state(on, &mut current_on) {
-                    sleep_interruptible(Duration::from_millis(500), &stop);
-                    continue;
-                }
-                sleep_interruptible(Duration::from_millis(50), &stop);
             }
         }
         LidLedMode::Off => {}

@@ -64,16 +64,18 @@ impl SensorReading {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LidLedMode {
-    Breathe,
+    Heartbeat,
     Blink,
+    Breathe,
     Off,
 }
 
 impl LidLedMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            LidLedMode::Breathe => "breathe",
+            LidLedMode::Heartbeat => "heartbeat",
             LidLedMode::Blink => "blink",
+            LidLedMode::Breathe => "breathe",
             LidLedMode::Off => "off",
         }
     }

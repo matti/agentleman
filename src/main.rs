@@ -17,10 +17,12 @@ use state::{GuardConfig, GuardState, LidTestTracker, StopReason};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliLidLedMode {
-    /// Smooth PWM breathing pulse (default on ThinkPads)
-    Breathe,
-    /// Simple on/off blink (uses hardware EC blink if writable, else low-CPU D-Bus)
+    /// Calm double-pulse heartbeat (default on ThinkPads, works without root)
+    Heartbeat,
+    /// Steady slow blink (uses hardware EC blink if writable, else low-CPU D-Bus)
     Blink,
+    /// Smooth software PWM breathe (requires direct sysfs write access; falls back to heartbeat)
+    Breathe,
     /// Do not touch the lid LED
     Off,
 }
@@ -28,8 +30,9 @@ enum CliLidLedMode {
 impl From<CliLidLedMode> for LidLedMode {
     fn from(m: CliLidLedMode) -> Self {
         match m {
-            CliLidLedMode::Breathe => LidLedMode::Breathe,
+            CliLidLedMode::Heartbeat => LidLedMode::Heartbeat,
             CliLidLedMode::Blink => LidLedMode::Blink,
+            CliLidLedMode::Breathe => LidLedMode::Breathe,
             CliLidLedMode::Off => LidLedMode::Off,
         }
     }
@@ -71,7 +74,7 @@ struct Cli {
     no_suspend: bool,
 
     /// ThinkPad lid logo dot LED mode while active (ignored if hardware is absent)
-    #[arg(long, value_enum, default_value_t = CliLidLedMode::Breathe)]
+    #[arg(long, value_enum, default_value_t = CliLidLedMode::Heartbeat)]
     lid_led: CliLidLedMode,
 
     /// Print current sensor readings and exit

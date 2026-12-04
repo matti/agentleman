@@ -49,6 +49,16 @@ pub fn compute_blink_on(elapsed: Duration, cycle: Duration) -> bool {
     (elapsed.as_millis() % cycle_ms) < (cycle_ms / 2)
 }
 
+/// Computes a calm double-pulse heartbeat pattern (lub-dub ... pause) over a 2.0s cycle:
+///   0..160ms   : ON  (lub)
+///   160..320ms : OFF
+///   320..480ms : ON  (dub)
+///   480..2000ms: OFF (pause)
+pub fn compute_heartbeat_on(elapsed: Duration) -> bool {
+    let ms = elapsed.as_millis() % 2000;
+    ms < 160 || (320..480).contains(&ms)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
     Interrupted,
@@ -544,11 +554,24 @@ mod tests {
 
     #[test]
     fn blink_phase_toggles_cleanly() {
-        let cycle = Duration::from_millis(1600);
+        let cycle = Duration::from_millis(2000);
         assert!(compute_blink_on(Duration::from_millis(0), cycle));
-        assert!(compute_blink_on(Duration::from_millis(799), cycle));
-        assert!(!compute_blink_on(Duration::from_millis(800), cycle));
-        assert!(!compute_blink_on(Duration::from_millis(1599), cycle));
-        assert!(compute_blink_on(Duration::from_millis(1600), cycle));
+        assert!(compute_blink_on(Duration::from_millis(999), cycle));
+        assert!(!compute_blink_on(Duration::from_millis(1000), cycle));
+        assert!(!compute_blink_on(Duration::from_millis(1999), cycle));
+        assert!(compute_blink_on(Duration::from_millis(2000), cycle));
+    }
+
+    #[test]
+    fn heartbeat_pattern_produces_double_pulse_and_pause() {
+        assert!(compute_heartbeat_on(Duration::from_millis(0)));
+        assert!(compute_heartbeat_on(Duration::from_millis(159)));
+        assert!(!compute_heartbeat_on(Duration::from_millis(160)));
+        assert!(!compute_heartbeat_on(Duration::from_millis(319)));
+        assert!(compute_heartbeat_on(Duration::from_millis(320)));
+        assert!(compute_heartbeat_on(Duration::from_millis(479)));
+        assert!(!compute_heartbeat_on(Duration::from_millis(480)));
+        assert!(!compute_heartbeat_on(Duration::from_millis(1999)));
+        assert!(compute_heartbeat_on(Duration::from_millis(2000)));
     }
 }
